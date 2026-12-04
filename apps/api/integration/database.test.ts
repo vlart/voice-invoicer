@@ -398,3 +398,159 @@ it('clears production cookies with Secure on logout', async () => {
     await productionApp.close();
   }
 });
+
+it('creates normalized customers belonging to the authenticated owner', async () => {
+  const userA = await createAccount('customer-owner-a@example.test');
+  const userB = await createAccount('customer-owner-b@example.test');
+  const cookieA = readSessionCookie(await login(userA.email));
+  const cookieB = readSessionCookie(await login(userB.email));
+  for (const [cookie, owner] of [[cookieA, userA], [cookieB, userB]] as const) {
+    const response = await inject({ method: 'POST', url: '/api/v1/customers', headers: { cookie }, payload: {
+      name: '  Customer name  ', email: ' Contact@Example.Test ', phone: ' +373 600 00 000 ',
+    } });
+    expect(response.statusCode).toBe(201);
+    expect(response.headers['cache-control']).toBe('no-store');
+    const customer = response.json().customer;
+    expect(customer).toMatchObject({ name: 'Customer name', email: 'contact@example.test', phone: '+373 600 00 000' });
+    expect(Object.keys(customer).sort()).toEqual(['createdAt', 'email', 'id', 'name', 'phone']);
+    expect(Number.isNaN(Date.parse(customer.createdAt))).toBe(false);
+    const stored = await database!.customer.findUniqueOrThrow({ where: { id: customer.id } });
+    expect(stored.ownerId).toBe(owner.id);
+  }
+  expect(await database!.customer.count({ where: { ownerId: userA.id } })).toBe(1);
+  expect(await database!.customer.count({ where: { ownerId: userB.id } })).toBe(1);
+});
+
+it('creates a customer with name only and null optional contacts', async () => {
+  const user = await createAccount('minimal-customer@example.test');
+  const cookie = readSessionCookie(await login(user.email));
+  const response = await inject({ method: 'POST', url: '/api/v1/customers', headers: { cookie }, payload: { name: 'Only name' } });
+  expect(response.statusCode).toBe(201);
+  expect(response.json().customer).toMatchObject({ name: 'Only name', email: null, phone: null });
+});
+
+it.each([
+  {}, { name: '' }, { name: '  ' }, { name: 'x'.repeat(201) }, { name: 123 },
+  { name: 'Customer', email: 'not-email' }, { name: 'Customer', email: '' },
+  { name: 'Customer', phone: '  ' }, { name: 'Customer', phone: 'x'.repeat(41) },
+  { name: 'Customer', ownerId: '00000000-0000-0000-0000-000000000001' },
+])('rejects invalid customer input or a claimed owner %# without writing data', async (payload) => {
+  const user = await createAccount(`invalid-customer-${Math.random().toString(16).slice(2)}@example.test`);
+  const cookie = readSessionCookie(await login(user.email));
+  const before = await database!.customer.count();
+  const response = await inject({ method: 'POST', url: '/api/v1/customers', headers: { cookie }, payload });
+  expect(response.statusCode).toBe(400);
+  expect(response.json().error.code).toBe('VALIDATION_ERROR');
+  expect(await database!.customer.count()).toBe(before);
+});
+
+it('rejects anonymous, expired and revoked sessions before customer validation', async () => {
+  const user = await createAccount('customer-session@example.test');
+  const cookie = readSessionCookie(await login(user.email));
+  const before = await database!.customer.count();
+  const absent = await inject({ method: 'POST', url: '/api/v1/customers', payload: {} });
+  expect(absent.statusCode).toBe(401);
+  await database!.session.updateMany({ where: { userId: user.id }, data: { expiresAt: new Date(0) } });
+  expect((await inject({ method: 'POST', url: '/api/v1/customers', headers: { cookie }, payload: { name: 'Forbidden' } })).statusCode).toBe(401);
+  const newCookie = readSessionCookie(await login(user.email));
+  await inject({ method: 'POST', url: '/api/v1/auth/logout', headers: { cookie: newCookie } });
+  expect((await inject({ method: 'POST', url: '/api/v1/customers', headers: { cookie: newCookie }, payload: { name: 'Forbidden' } })).statusCode).toBe(401);
+  expect(await database!.customer.count()).toBe(before);
+});
+
+it('blocks customer creation from a foreign origin without touching data', async () => {
+  const user = await createAccount('customer-csrf@example.test');
+  const cookie = readSessionCookie(await login(user.email));
+  const before = await database!.customer.count();
+  const response = await inject({ method: 'POST', url: '/api/v1/customers', headers: { cookie, origin: 'https://attacker.example' }, payload: { name: 'Forbidden' } });
+  expect(response.statusCode).toBe(403);
+  expect(await database!.customer.count()).toBe(before);
+});
+
+it('enforces the Customer owner foreign key in PostgreSQL', async () => {
+  await expect(database!.customer.create({ data: { ownerId: '00000000-0000-0000-0000-000000000000', name: 'Missing owner' } })).rejects.toMatchObject({ code: 'P2003' });
+});
+
+it('returns an empty list for a new owner without exposing existing customers', async () => {
+  const user = await createAccount('empty-customer-list@example.test');
+  const cookie = readSessionCookie(await login(user.email));
+  const response = await inject({ method: 'GET', url: '/api/v1/customers', headers: { cookie } });
+  expect(response.statusCode).toBe(200);
+  expect(response.headers['cache-control']).toBe('no-store');
+  expect(response.json()).toEqual({ customers: [], nextCursor: null });
+});
+
+it('isolates two owners across lists and cursor boundaries, including a foreign cursor', async () => {
+  const userA = await createAccount('list-owner-a@example.test');
+  const userB = await createAccount('list-owner-b@example.test');
+  const cookieA = readSessionCookie(await login(userA.email));
+  const cookieB = readSessionCookie(await login(userB.email));
+  const ids = Array.from({ length: 5 }, (_, i) => `30000000-0000-4000-8000-${(i + 1).toString(16).padStart(12, '0')}`);
+  await database!.customer.createMany({ data: ids.map((id, i) => ({
+    id, ownerId: i % 2 === 0 ? userA.id : userB.id, name: i % 2 === 0 ? 'Owner A customer' : 'Private B customer',
+  })) });
+  const list = async (cookie: string, query = '') => {
+    const response = await inject({ method: 'GET', url: '/api/v1/customers' + query, headers: { cookie } });
+    expect(response.statusCode).toBe(200);
+    expect(Object.keys(response.json()).sort()).toEqual(['customers', 'nextCursor']);
+    return response.json() as { customers: { id: string }[]; nextCursor: string | null };
+  };
+  const allA = await list(cookieA);
+  const allB = await list(cookieB);
+  expect(allA.customers.map(c => c.id)).toEqual([ids[0], ids[2], ids[4]]);
+  expect(allB.customers.map(c => c.id)).toEqual([ids[1], ids[3]]);
+  expect(JSON.stringify(allA)).not.toContain('Private B customer');
+  expect(Object.keys(allA.customers[0]!).sort()).toEqual(['createdAt', 'email', 'id', 'name', 'phone']);
+  let cursor: string | null = null;
+  const visited: string[] = [];
+  for (let page = 0; page < 3; page++) {
+    const result = await list(cookieA, '?limit=1' + (cursor ? `&cursor=${cursor}` : ''));
+    expect(result.customers).toHaveLength(1);
+    visited.push(result.customers[0]!.id);
+    cursor = result.nextCursor;
+  }
+  expect(visited).toEqual([ids[0], ids[2], ids[4]]);
+  expect(cursor).toBeNull();
+  expect((await list(cookieA, `?cursor=${ids[1]}`)).customers.map(c => c.id)).toEqual([ids[2], ids[4]]);
+  expect(await list(cookieA, '?cursor=ffffffff-ffff-4fff-bfff-ffffffffffff')).toEqual({ customers: [], nextCursor: null });
+  expect((await inject({ method: 'GET', url: `/api/v1/customers?ownerId=${userA.id}`, headers: { cookie: cookieB } })).statusCode).toBe(400);
+});
+
+it('bounds response size with a default of 20 and maximum limit of 100', async () => {
+  const user = await createAccount('bounded-customer-list@example.test');
+  const cookie = readSessionCookie(await login(user.email));
+  const ids = Array.from({ length: 105 }, (_, i) => `40000000-0000-4000-8000-${(i + 1).toString(16).padStart(12, '0')}`);
+  await database!.customer.createMany({ data: ids.map(id => ({ id, ownerId: user.id, name: 'Pagination fixture' })) });
+  const first = await inject({ method: 'GET', url: '/api/v1/customers', headers: { cookie } });
+  expect(first.json().customers).toHaveLength(20);
+  expect(first.json().nextCursor).toBe(ids[19]);
+  const max = await inject({ method: 'GET', url: '/api/v1/customers?limit=100', headers: { cookie } });
+  expect(max.json().customers).toHaveLength(100);
+  expect(max.json().nextCursor).toBe(ids[99]);
+  const last = await inject({ method: 'GET', url: `/api/v1/customers?limit=5&cursor=${ids[99]}`, headers: { cookie } });
+  expect(last.json().customers.map((c: { id: string }) => c.id)).toEqual(ids.slice(100));
+  expect(last.json().nextCursor).toBeNull();
+});
+
+it.each([
+  'limit=0', 'limit=101', 'limit=-1', 'limit=1.5', 'limit=abc', 'limit=01', 'limit=',
+  'limit=1&limit=2', 'cursor=not-a-uuid', 'cursor=', 'ownerId=claimed-owner', 'unexpected=value',
+])('rejects invalid pagination or ownership query %#', async (query) => {
+  const user = await createAccount(`list-invalid-${randomBytes(4).toString('hex')}@example.test`);
+  const cookie = readSessionCookie(await login(user.email));
+  const response = await inject({ method: 'GET', url: '/api/v1/customers?' + query, headers: { cookie } });
+  expect(response.statusCode).toBe(400);
+  expect(response.json().error.code).toBe('VALIDATION_ERROR');
+});
+
+it('rejects anonymous, forged, expired and revoked sessions for customer lists', async () => {
+  expect((await inject({ method: 'GET', url: '/api/v1/customers' })).statusCode).toBe(401);
+  expect((await inject({ method: 'GET', url: '/api/v1/customers', headers: { cookie: 'voiceinvoice_session=' + '0'.repeat(64) } })).statusCode).toBe(401);
+  const user = await createAccount('list-session-check@example.test');
+  const cookie = readSessionCookie(await login(user.email));
+  await database!.session.updateMany({ where: { userId: user.id }, data: { expiresAt: new Date(0) } });
+  expect((await inject({ method: 'GET', url: '/api/v1/customers', headers: { cookie } })).statusCode).toBe(401);
+  const revokedCookie = readSessionCookie(await login(user.email));
+  await inject({ method: 'POST', url: '/api/v1/auth/logout', headers: { cookie: revokedCookie } });
+  expect((await inject({ method: 'GET', url: '/api/v1/customers', headers: { cookie: revokedCookie } })).statusCode).toBe(401);
+});

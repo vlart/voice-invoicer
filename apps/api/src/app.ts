@@ -4,6 +4,7 @@ import type { FastifyError } from 'fastify';
 import type { createDatabase } from './database.js';
 import { registerRegistrationRoute } from './routes/register.js';
 import { registerSessionRoutes } from './routes/login.js';
+import { registerCustomerRoutes } from './routes/customers.js';
 import { configureCsrf } from './auth/csrf.js';
 
 export function buildApp({ logger = true, database, secureCookies = true, appOrigin = 'http://127.0.0.1:3000' }: {
@@ -45,6 +46,7 @@ export function buildApp({ logger = true, database, secureCookies = true, appOri
     app.register(cookie);
     registerRegistrationRoute(app, database);
     app.register(async (auth) => registerSessionRoutes(auth, database, secureCookies));
+    app.register(async (customers) => registerCustomerRoutes(customers, database));
   }
 
   return app;
