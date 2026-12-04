@@ -554,3 +554,258 @@ it('rejects anonymous, forged, expired and revoked sessions for customer lists',
   await inject({ method: 'POST', url: '/api/v1/auth/logout', headers: { cookie: revokedCookie } });
   expect((await inject({ method: 'GET', url: '/api/v1/customers', headers: { cookie: revokedCookie } })).statusCode).toBe(401);
 });
+
+
+async function draftContext(label: string) {
+  const user = await createAccount(`draft-${label}-${randomBytes(4).toString('hex')}@example.test`);
+  const cookie = readSessionCookie(await login(user.email));
+  const response = await inject({ method: 'POST', url: '/api/v1/customers', headers: { cookie }, payload: { name: 'Invoice customer' } });
+  expect(response.statusCode).toBe(201);
+  return { user, cookie, customerId: response.json().customer.id as string };
+}
+
+function draftInput(customerId: string) {
+  return { customerId, currency: 'EUR', lines: [
+    { description: '  Work  ', quantity: 3, unitPriceMinor: '1234' },
+    { description: 'Material', quantity: 2, unitPriceMinor: '250' },
+  ] };
+}
+function draftLine(patch: Record<string, unknown> = {}) {
+  return { description: 'Work', quantity: 1, unitPriceMinor: '100', ...patch };
+}
+
+it.each(['MDL', 'EUR', 'USD'])('creates an atomic draft in %s with server-calculated string amounts', async currency => {
+  const context = await draftContext(currency.toLowerCase());
+  const response = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie }, payload: { ...draftInput(context.customerId), currency } });
+  expect(response.statusCode).toBe(201);
+  expect(response.headers['cache-control']).toBe('no-store');
+  const invoice = response.json().invoice;
+  expect(Object.keys(invoice).sort()).toEqual(['createdAt', 'currency', 'customerId', 'id', 'lines', 'status', 'totalMinor']);
+  expect(invoice).toMatchObject({ customerId: context.customerId, currency, status: 'draft', totalMinor: '4202' });
+  expect(invoice.lines.map((line: { position: number; description: string; lineTotalMinor: string }) => [line.position, line.description, line.lineTotalMinor])).toEqual([[0, 'Work', '3702'], [1, 'Material', '500']]);
+  expect(invoice.lines[0].unitPriceMinor).toBe('1234');
+  const stored = await database!.invoice.findUniqueOrThrow({ where: { id: invoice.id }, include: { lines: { orderBy: { position: 'asc' } } } });
+  expect(stored.ownerId).toBe(context.user.id);
+  expect(stored.totalMinor).toBe(4202n);
+  expect(stored.lines.map(line => line.lineTotalMinor)).toEqual([3702n, 500n]);
+});
+
+it('preserves amounts beyond Number.MAX_SAFE_INTEGER exactly', async () => {
+  const context = await draftContext('precision');
+  const response = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie }, payload: {
+    customerId: context.customerId, currency: 'EUR', lines: [draftLine({ unitPriceMinor: '9007199254740993' }), draftLine({ unitPriceMinor: '1' })],
+  } });
+  expect(response.statusCode).toBe(201);
+  expect(response.json().invoice.totalMinor).toBe('9007199254740994');
+  const stored = await database!.invoice.findUniqueOrThrow({ where: { id: response.json().invoice.id } });
+  expect(stored.totalMinor).toBe(9007199254740994n);
+});
+
+it('accepts the exact PostgreSQL BIGINT maximum without rounding', async () => {
+  const context = await draftContext('max');
+  const response = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie }, payload: {
+    customerId: context.customerId, currency: 'USD', lines: [draftLine({ unitPriceMinor: '9223372036854775807' })],
+  } });
+  expect(response.statusCode).toBe(201);
+  expect(response.json().invoice.totalMinor).toBe('9223372036854775807');
+});
+
+it('accepts 100 zero-price lines and the maximum integer quantity', async () => {
+  const context = await draftContext('zero');
+  const response = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie }, payload: {
+    customerId: context.customerId, currency: 'MDL', lines: Array.from({ length: 100 }, () => draftLine({ quantity: 1000000, unitPriceMinor: '0' })),
+  } });
+  expect(response.statusCode).toBe(201);
+  expect(response.json().invoice.totalMinor).toBe('0');
+  expect(response.json().invoice.lines).toHaveLength(100);
+  expect(response.json().invoice.lines[99].position).toBe(99);
+});
+
+it.each([
+  { lines: [draftLine({ unitPriceMinor: 100 })] },
+  { lines: [draftLine({ unitPriceMinor: '0.1' })] },
+  { lines: [draftLine({ unitPriceMinor: '-1' })] },
+  { lines: [draftLine({ unitPriceMinor: '01' })] },
+  { lines: [draftLine({ unitPriceMinor: '1e2' })] },
+  { lines: [draftLine({ unitPriceMinor: '10' + String.fromCharCode(10) })] },
+  { lines: [draftLine({ unitPriceMinor: '99999999999999999999' })] },
+  { lines: [draftLine({ quantity: 0 })] },
+  { lines: [draftLine({ quantity: 1.5 })] },
+  { lines: [draftLine({ quantity: '2' })] },
+  { lines: [draftLine({ quantity: 1000001 })] },
+  { lines: [draftLine({ description: '  ' })] },
+  { lines: [draftLine({ description: 'x'.repeat(501) })] },
+  { lines: [{ description: 'Missing price', quantity: 1 }] },
+  { lines: [{ description: 'Missing quantity', unitPriceMinor: '100' }] },
+  { lines: [] }, { lines: Array.from({ length: 101 }, () => draftLine()) },
+  { currency: 'GBP' }, { currency: 'eur' }, { currency: null },
+  { totalMinor: '1' }, { ownerId: 'claimed-owner' }, { status: 'paid' },
+  { lines: [draftLine({ lineTotalMinor: '1' })] },
+])('rejects invalid or forged draft fields %# without partial writes', async patch => {
+  const context = await draftContext('invalid');
+  const invoices = await database!.invoice.count();
+  const lines = await database!.invoiceLine.count();
+  const response = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie }, payload: { ...draftInput(context.customerId), ...patch } });
+  expect(response.statusCode).toBe(400);
+  expect(response.json().error.code).toBe('VALIDATION_ERROR');
+  expect(await database!.invoice.count()).toBe(invoices);
+  expect(await database!.invoiceLine.count()).toBe(lines);
+});
+
+it.each([
+  { lines: [draftLine({ unitPriceMinor: '9223372036854775808' })] },
+  { lines: [draftLine({ unitPriceMinor: '9223372036854775807', quantity: 2 })] },
+  { lines: [draftLine({ unitPriceMinor: '9223372036854775807' }), draftLine({ unitPriceMinor: '1' })] },
+])('rejects price, product or sum overflow %# before saving', async ({ lines }) => {
+  const context = await draftContext('overflow');
+  const before = await database!.invoice.count();
+  const response = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie }, payload: { customerId: context.customerId, currency: 'EUR', lines } });
+  expect(response.statusCode).toBe(422);
+  expect(response.json().error.code).toBe('AMOUNT_LIMIT_EXCEEDED');
+  expect(await database!.invoice.count()).toBe(before);
+});
+
+it('returns the same 404 for another owners customer and an absent customer', async () => {
+  const owner = await draftContext('owner');
+  const other = await draftContext('other');
+  const before = await database!.invoice.count();
+  for (const customerId of [owner.customerId, '00000000-0000-0000-0000-000000000000']) {
+    const response = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: other.cookie }, payload: draftInput(customerId) });
+    expect(response.statusCode).toBe(404);
+    expect(response.json()).toEqual({ error: { code: 'CUSTOMER_NOT_FOUND', message: 'Customer not found', details: [] } });
+  }
+  expect(await database!.invoice.count()).toBe(before);
+});
+
+it('enforces the same customer owner in PostgreSQL independently of API checks', async () => {
+  const owner = await draftContext('fk-a');
+  const other = await createAccount('invoice-fk-other@example.test');
+  await expect(database!.invoice.create({ data: { ownerId: other.id, customerId: owner.customerId, currency: 'EUR', totalMinor: 0n } })).rejects.toMatchObject({ code: 'P2003' });
+});
+
+it('rejects anonymous, expired, revoked and CSRF draft requests without writing invoices', async () => {
+  const context = await draftContext('session');
+  const payload = draftInput(context.customerId);
+  const before = await database!.invoice.count();
+  expect((await inject({ method: 'POST', url: '/api/v1/invoices', payload })).statusCode).toBe(401);
+  expect((await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie, origin: 'https://attacker.example' }, payload })).statusCode).toBe(403);
+  await database!.session.updateMany({ where: { userId: context.user.id }, data: { expiresAt: new Date(0) } });
+  expect((await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie }, payload })).statusCode).toBe(401);
+  const cookie = readSessionCookie(await login(context.user.email));
+  await inject({ method: 'POST', url: '/api/v1/auth/logout', headers: { cookie } });
+  expect((await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie }, payload })).statusCode).toBe(401);
+  expect(await database!.invoice.count()).toBe(before);
+});
+
+it('rolls back the invoice and all lines if a database constraint rejects a line', async () => {
+  const context = await draftContext('rollback');
+  const beforeInvoices = await database!.invoice.count();
+  const beforeLines = await database!.invoiceLine.count();
+  await database!.$executeRaw`ALTER TABLE "InvoiceLine" ADD CONSTRAINT "g4_test_line_failure" CHECK ("description" <> 'rollback probe')`;
+  try {
+    const response = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie }, payload: {
+      customerId: context.customerId, currency: 'EUR', lines: [draftLine(), draftLine({ description: 'rollback probe' })],
+    } });
+    expect(response.statusCode).toBe(500);
+    expect(response.json().error.code).toBe('INTERNAL_ERROR');
+    expect(await database!.invoice.count()).toBe(beforeInvoices);
+    expect(await database!.invoiceLine.count()).toBe(beforeLines);
+  } finally {
+    await database!.$executeRaw`ALTER TABLE "InvoiceLine" DROP CONSTRAINT "g4_test_line_failure"`;
+  }
+});
+
+it('keeps stored line arithmetic valid even for direct database writes', async () => {
+  const context = await draftContext('db-check');
+  const response = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie }, payload: draftInput(context.customerId) });
+  expect(response.statusCode).toBe(201);
+  const line = response.json().invoice.lines[0];
+  await expect(database!.invoiceLine.update({ where: { id: line.id }, data: { lineTotalMinor: 1n } })).rejects.toThrow();
+  const stored = await database!.invoiceLine.findUniqueOrThrow({ where: { id: line.id } });
+  expect(stored.lineTotalMinor).toBe(3702n);
+});
+
+it.each(['MDL', 'EUR', 'USD'])('reads the owners saved %s draft with the same public response as creation', async currency => {
+  const context = await draftContext('read-' + currency.toLowerCase());
+  const created = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie }, payload: { ...draftInput(context.customerId), currency } });
+  expect(created.statusCode).toBe(201);
+  const response = await inject({ method: 'GET', url: `/api/v1/invoices/${created.json().invoice.id}`, headers: { cookie: context.cookie } });
+  expect(response.statusCode).toBe(200);
+  expect(response.headers['cache-control']).toBe('no-store');
+  expect(response.json()).toEqual(created.json());
+  expect(Object.keys(response.json().invoice).sort()).toEqual(['createdAt', 'currency', 'customerId', 'id', 'lines', 'status', 'totalMinor']);
+  expect(Object.keys(response.json().invoice.lines[0]).sort()).toEqual(['description', 'id', 'lineTotalMinor', 'position', 'quantity', 'unitPriceMinor']);
+});
+
+it('returns identical 404 responses for foreign and absent invoices in both owner directions', async () => {
+  const a = await draftContext('read-owner-a');
+  const b = await draftContext('read-owner-b');
+  const createdA = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: a.cookie }, payload: draftInput(a.customerId) });
+  const createdB = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: b.cookie }, payload: draftInput(b.customerId) });
+  const idA = createdA.json().invoice.id as string;
+  const idB = createdB.json().invoice.id as string;
+  const attempts = [[b.cookie, idA], [a.cookie, idB], [a.cookie, '00000000-0000-0000-0000-000000000000']];
+  for (const [cookie, id] of attempts) {
+    const response = await inject({ method: 'GET', url: `/api/v1/invoices/${id}`, headers: { cookie } });
+    expect(response.statusCode).toBe(404);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.json()).toEqual({ error: { code: 'INVOICE_NOT_FOUND', message: 'Invoice not found', details: [] } });
+  }
+});
+
+it('reads lines by persisted position rather than insertion order', async () => {
+  const context = await draftContext('read-order');
+  const invoice = await database!.invoice.create({ data: {
+    ownerId: context.user.id, customerId: context.customerId, currency: 'EUR', totalMinor: 600n,
+    lines: { create: [
+      { description: 'Third', position: 2, quantity: 1, unitPriceMinor: 300n, lineTotalMinor: 300n },
+      { description: 'First', position: 0, quantity: 1, unitPriceMinor: 100n, lineTotalMinor: 100n },
+      { description: 'Second', position: 1, quantity: 1, unitPriceMinor: 200n, lineTotalMinor: 200n },
+    ] },
+  } });
+  const response = await inject({ method: 'GET', url: `/api/v1/invoices/${invoice.id}`, headers: { cookie: context.cookie } });
+  expect(response.statusCode).toBe(200);
+  expect(response.json().invoice.lines.map((line: { position: number; description: string }) => [line.position, line.description])).toEqual([[0, 'First'], [1, 'Second'], [2, 'Third']]);
+  expect(response.json().invoice.totalMinor).toBe('600');
+});
+
+it.each(['9007199254740993', '9223372036854775807'])('reads large monetary strings %s without precision loss', async unitPriceMinor => {
+  const context = await draftContext('read-bigint');
+  const created = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie }, payload: {
+    customerId: context.customerId, currency: 'MDL', lines: [draftLine({ unitPriceMinor })],
+  } });
+  expect(created.statusCode).toBe(201);
+  const response = await inject({ method: 'GET', url: `/api/v1/invoices/${created.json().invoice.id}`, headers: { cookie: context.cookie } });
+  expect(response.statusCode).toBe(200);
+  expect(response.json().invoice.totalMinor).toBe(unitPriceMinor);
+  expect(response.json().invoice.lines[0].unitPriceMinor).toBe(unitPriceMinor);
+  expect(response.json().invoice.lines[0].lineTotalMinor).toBe(unitPriceMinor);
+});
+
+it('rejects absent, forged, expired and revoked sessions before reading an invoice', async () => {
+  const context = await draftContext('read-session');
+  const created = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie }, payload: draftInput(context.customerId) });
+  const url = `/api/v1/invoices/${created.json().invoice.id}`;
+  expect((await inject({ method: 'GET', url })).statusCode).toBe(401);
+  expect((await inject({ method: 'GET', url, headers: { cookie: 'voiceinvoice_session=' + '0'.repeat(64) } })).statusCode).toBe(401);
+  await database!.session.updateMany({ where: { userId: context.user.id }, data: { expiresAt: new Date(0) } });
+  expect((await inject({ method: 'GET', url, headers: { cookie: context.cookie } })).statusCode).toBe(401);
+  const revoked = readSessionCookie(await login(context.user.email));
+  await inject({ method: 'POST', url: '/api/v1/auth/logout', headers: { cookie: revoked } });
+  expect((await inject({ method: 'GET', url, headers: { cookie: revoked } })).statusCode).toBe(401);
+});
+
+it.each(['not-a-uuid', '%27%20OR%201%3D1--'])('rejects invalid invoice path id %#', async id => {
+  const context = await draftContext('read-invalid-id');
+  const response = await inject({ method: 'GET', url: `/api/v1/invoices/${id}`, headers: { cookie: context.cookie } });
+  expect(response.statusCode).toBe(400);
+  expect(response.json().error.code).toBe('VALIDATION_ERROR');
+});
+
+it.each(['ownerId=claimed-owner', 'include=owner'])('rejects ownership or data-expansion query %#', async query => {
+  const context = await draftContext('read-query');
+  const created = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie }, payload: draftInput(context.customerId) });
+  const response = await inject({ method: 'GET', url: `/api/v1/invoices/${created.json().invoice.id}?${query}`, headers: { cookie: context.cookie } });
+  expect(response.statusCode).toBe(400);
+  expect(response.json().error.code).toBe('VALIDATION_ERROR');
+});

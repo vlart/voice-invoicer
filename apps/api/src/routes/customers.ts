@@ -1,12 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import type { createDatabase } from '../database.js';
-import { cookieName, getSessionUser } from '../auth/session.js';
-
-declare module 'fastify' {
-  interface FastifyRequest {
-    customerOwnerId: string | null;
-  }
-}
+import { protectWithSession } from '../auth/session.js';
 
 type CustomerInput = { name: string; email?: string; phone?: string };
 
@@ -23,15 +17,7 @@ const customerSchema = {
 };
 
 export async function registerCustomerRoutes(app: FastifyInstance, database: ReturnType<typeof createDatabase>) {
-  app.decorateRequest('customerOwnerId', null);
-  app.addHook('onRequest', async (request, reply) => {
-    const user = await getSessionUser(database, request.cookies[cookieName]);
-    if (!user) {
-      return reply.code(401).send({ error: { code: 'UNAUTHENTICATED', message: 'Authentication required', details: [] } });
-    }
-    request.customerOwnerId = user.id;
-    reply.header('Cache-Control', 'no-store');
-  });
+  protectWithSession(app, database);
 
   app.get<{ Querystring: { limit?: string; cursor?: string } }>('/api/v1/customers', {
     schema: {
@@ -56,7 +42,7 @@ export async function registerCustomerRoutes(app: FastifyInstance, database: Ret
     const limit = Number(request.query.limit ?? '20');
     const rows = await database.customer.findMany({
       where: {
-        ownerId: request.customerOwnerId!,
+        ownerId: request.authenticatedUserId!,
         ...(request.query.cursor ? { id: { gt: request.query.cursor } } : {}),
       },
       orderBy: { id: 'asc' },
@@ -100,7 +86,7 @@ export async function registerCustomerRoutes(app: FastifyInstance, database: Ret
   }, async (request, reply) => {
     const customer = await database.customer.create({
       data: {
-        ownerId: request.customerOwnerId!, name: request.body.name,
+        ownerId: request.authenticatedUserId!, name: request.body.name,
         email: request.body.email, phone: request.body.phone,
       },
       select: customerSelect,

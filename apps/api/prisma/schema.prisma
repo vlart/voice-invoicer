@@ -15,6 +15,7 @@ model User {
   createdAt    DateTime   @default(now()) @db.Timestamptz(3)
   sessions     Session[]
   customers    Customer[]
+  invoices     Invoice[]
 }
 
 model Session {
@@ -34,5 +35,46 @@ model Customer {
   phone     String?  @db.VarChar(40)
   createdAt DateTime @default(now()) @db.Timestamptz(3)
 
+  invoices Invoice[]
+
+  @@unique([id, ownerId])
   @@index([ownerId])
+}
+
+enum Currency {
+  MDL
+  EUR
+  USD
+}
+
+enum InvoiceStatus {
+  draft
+  sent
+  paid
+}
+
+model Invoice {
+  id         String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ownerId    String        @db.Uuid
+  owner      User          @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  customerId String        @db.Uuid
+  customer   Customer      @relation(fields: [customerId, ownerId], references: [id, ownerId], onDelete: Restrict, onUpdate: Restrict)
+  currency   Currency
+  status     InvoiceStatus @default(draft)
+  totalMinor BigInt
+  createdAt  DateTime      @default(now()) @db.Timestamptz(3)
+  lines      InvoiceLine[]
+}
+
+model InvoiceLine {
+  id             String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  invoiceId      String  @db.Uuid
+  invoice        Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  description    String  @db.VarChar(500)
+  quantity       Int
+  unitPriceMinor BigInt
+  lineTotalMinor BigInt
+  position       Int
+
+  @@unique([invoiceId, position])
 }
