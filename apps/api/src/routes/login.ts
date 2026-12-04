@@ -1,15 +1,13 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { verify } from '@node-rs/argon2';
 import type { FastifyInstance } from 'fastify';
 import type { createDatabase } from '../database.js';
 import { hashPassword } from '../auth/password.js';
-import { credentialsBodySchema, normalizeEmail, publicUserSelect, userResponseSchema } from '../auth/contracts.js';
+import { credentialsBodySchema, normalizeEmail, userResponseSchema } from '../auth/contracts.js';
 import type { Credentials } from '../auth/contracts.js';
 
-const cookieName = 'voiceinvoice_session';
+import { cookieName, validToken, hashToken, getSessionUser } from '../auth/session.js';
 const lifetimeSeconds = 7 * 24 * 60 * 60;
-const validToken = (token: string | undefined): token is string => typeof token === 'string' && /^[0-9a-f]{64}$/.test(token);
-const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
 
 export async function registerSessionRoutes(app: FastifyInstance, database: ReturnType<typeof createDatabase>, secureCookies: boolean) {
   const dummyHash = await hashPassword(randomBytes(32).toString('hex'));
@@ -65,14 +63,11 @@ export async function registerSessionRoutes(app: FastifyInstance, database: Retu
     },
   }, async (request, reply) => {
     const token = request.cookies[cookieName];
-    const session = validToken(token) ? await database.session.findUnique({
-      where: { tokenHash: hashToken(token) },
-      select: { expiresAt: true, user: { select: publicUserSelect } },
-    }) : null;
-    if (!session || session.expiresAt.getTime() <= Date.now()) {
+    const user = await getSessionUser(database, token);
+    if (!user) {
       if (token !== undefined) reply.clearCookie(cookieName, cookieOptions);
       return reply.code(401).send({ error: { code: 'UNAUTHENTICATED', message: 'Authentication required', details: [] } });
     }
-    return { user: session.user };
+    return { user };
   });
 }
