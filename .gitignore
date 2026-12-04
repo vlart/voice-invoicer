@@ -1,0 +1,29 @@
+.tools/
+.cache/
+node_modules/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+.DS_Store
+.data/
+apps/api/src/generated/
+
+# Local credentials, editor state, diagnostics and database exports
+*.log
+*.sql.gz
+*.dump
+*.backup
+*.pem
+*.key
+*.p12
+*.pfx
+.pgpass
+.netrc
+.npmrc.local
+.idea/
+.vscode/
+
+# Private planning, instructions and progress; shared separately
+/documentation/

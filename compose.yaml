@@ -1,0 +1,25 @@
+name: voice-invoicer
+
+services:
+  db:
+    image: postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+    environment:
+      POSTGRES_USER: voiceinvoice
+      POSTGRES_DB: voiceinvoice
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run ./scripts/npm.sh run db:setup first}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - type: bind
+        source: ./.data/postgres
+        target: /var/lib/postgresql
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped

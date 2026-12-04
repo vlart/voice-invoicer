@@ -1,0 +1,51 @@
+{
+  "name": "voice-invoicer",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "26.14.0",
+    "npm": "11.21.3"
+  },
+  "packageManager": "npm@11.21.3",
+  "scripts": {
+    "check:env": "node scripts/check-environment.mjs",
+    "dev": "node --env-file=.env --import tsx --watch apps/api/src/server.ts",
+    "typecheck": "tsc -p apps/api/tsconfig.test.json",
+    "build": "tsc -p apps/api/tsconfig.json",
+    "start": "node --env-file=.env apps/api/dist/server.js",
+    "test": "vitest run apps/api/test",
+    "db:setup": "node scripts/setup-database.mjs",
+    "db:up": "docker compose up -d --wait db",
+    "db:down": "docker compose down",
+    "db:status": "docker compose ps",
+    "db:sql": "./scripts/db-sql.sh",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate dev",
+    "db:deploy": "prisma migrate deploy",
+    "db:migrations": "prisma migrate status",
+    "db:check": "node --env-file=.env --import tsx apps/api/src/scripts/check-database.ts",
+    "test:db": "node --env-file=.env node_modules/vitest/vitest.mjs run apps/api/integration"
+  },
+  "dependencies": {
+    "@fastify/cookie": "11.1.5",
+    "@node-rs/argon2": "2.2.2",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "fastify": "5.12.8",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "@types/pg": "8.23.1",
+    "prisma": "7.10.1",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  },
+  "overrides": {
+    "@prisma/config": {
+      "effect": "3.22.1"
+    }
+  }
+}

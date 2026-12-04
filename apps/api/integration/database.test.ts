@@ -1,0 +1,400 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { verify } from '@node-rs/argon2';
+import { buildApp } from '../src/app.js';
+import type { InjectOptions } from 'fastify';
+import pg from 'pg';
+import { createDatabase } from '../src/database.js';
+
+const sourceUrl = new URL(process.env.DATABASE_URL ?? '');
+if (!['127.0.0.1', 'localhost'].includes(sourceUrl.hostname) || sourceUrl.pathname !== '/voiceinvoice') {
+  throw new Error('Database tests require the local voiceinvoice database');
+}
+const testName = `voiceinvoice_test_${randomBytes(8).toString('hex')}`;
+const testUrl = new URL(sourceUrl);
+testUrl.pathname = `/${testName}`;
+const adminUrl = new URL(sourceUrl);
+adminUrl.pathname = '/postgres';
+const admin = new pg.Client({ connectionString: adminUrl.toString() });
+let database: ReturnType<typeof createDatabase> | undefined;
+let created = false;
+let app: ReturnType<typeof buildApp> | undefined;
+
+const trustedOrigin = 'http://127.0.0.1:3000';
+function inject(options: InjectOptions) {
+  return app!.inject({ ...options, headers: { origin: trustedOrigin, ...options.headers } });
+}
+
+beforeAll(async () => {
+  await admin.connect();
+  await admin.query(`CREATE DATABASE "${testName}"`);
+  created = true;
+  // Apply committed SQL to a genuinely empty database; never reset the development DB.
+  execFileSync(process.execPath, ['node_modules/prisma/build/index.js', 'migrate', 'deploy'], {
+    env: { ...process.env, DATABASE_URL: testUrl.toString() },
+    stdio: 'pipe',
+    timeout: 30_000,
+  });
+  database = createDatabase(testUrl.toString());
+  app = buildApp({ logger: false, database, secureCookies: false });
+}, 40_000);
+
+afterAll(async () => {
+  try {
+    await app?.close();
+    await database?.$disconnect();
+  } finally {
+    try {
+      if (created) await admin.query(`DROP DATABASE "${testName}" WITH (FORCE)`);
+    } finally {
+      await admin.end();
+    }
+  }
+});
+
+it('applies the migration to an empty database', async () => {
+  expect(await database!.user.count()).toBe(0);
+});
+
+it('creates and reads User with database-generated UUID and timestamp', async () => {
+  const user = await database!.user.create({
+    data: { email: 'migration-check@example.test', passwordHash: 'test-only-placeholder-not-a-real-password-hash' },
+    select: { id: true, email: true, createdAt: true },
+  });
+  expect(user.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  expect(user.createdAt).toBeInstanceOf(Date);
+  expect(await database!.user.findUnique({ where: { email: user.email }, select: { id: true } })).toEqual({ id: user.id });
+});
+
+it('rejects a duplicate email with the database unique constraint', async () => {
+  const data = { email: 'unique-check@example.test', passwordHash: 'test-only-placeholder-not-a-real-password-hash' };
+  await database!.user.create({ data });
+  await expect(database!.user.create({ data })).rejects.toMatchObject({ code: 'P2002' });
+});
+
+const examplePassword = '  long example passphrase  ';
+
+it('registers a normalized email and stores only a salted Argon2id hash', async () => {
+  const response = await inject({
+    method: 'POST', url: '/api/v1/auth/register',
+    payload: { email: ' Registration@Example.Test ', password: examplePassword },
+  });
+  expect(response.statusCode).toBe(201);
+  expect(response.headers['set-cookie']).toBeUndefined();
+  const body = response.json();
+  expect(Object.keys(body)).toEqual(['user']);
+  expect(Object.keys(body.user).sort()).toEqual(['createdAt', 'email', 'id']);
+  expect(body.user.email).toBe('registration@example.test');
+  expect(Number.isNaN(Date.parse(body.user.createdAt))).toBe(false);
+  const stored = await database!.user.findUniqueOrThrow({ where: { id: body.user.id } });
+  expect(stored.passwordHash).toMatch(/^\$argon2id\$v=19\$m=19456,t=2,p=1\$/);
+  expect(await verify(stored.passwordHash, examplePassword)).toBe(true);
+  expect(await verify(stored.passwordHash, examplePassword.trim())).toBe(false);
+  expect(await verify(stored.passwordHash, 'different incorrect password')).toBe(false);
+  expect(response.body).not.toContain(stored.passwordHash);
+  expect(response.body).not.toContain(examplePassword);
+});
+
+it('uses distinct salts for identical passwords', async () => {
+  for (const email of ['salt-one@example.test', 'salt-two@example.test']) {
+    const response = await inject({ method: 'POST', url: '/api/v1/auth/register', payload: { email, password: examplePassword } });
+    expect(response.statusCode).toBe(201);
+  }
+  const first = await database!.user.findUniqueOrThrow({ where: { email: 'salt-one@example.test' } });
+  const second = await database!.user.findUniqueOrThrow({ where: { email: 'salt-two@example.test' } });
+  expect(first.passwordHash).not.toBe(second.passwordHash);
+});
+
+it.each([
+  { email: 'not-an-email', password: examplePassword },
+  { email: 'broken@', password: examplePassword },
+  { email: 'x'.repeat(250) + '@example.test', password: examplePassword },
+  { email: 123, password: examplePassword },
+  { email: 'invalid-body@example.test', password: 123456789012345 },
+  { email: 'invalid-body@example.test', password: 'short' },
+  { email: 'invalid-body@example.test', password: 'x'.repeat(129) },
+  { email: 'invalid-body@example.test', password: '🔐'.repeat(129) },
+  { email: 'invalid-body@example.test' },
+  { password: examplePassword },
+  { email: 'invalid-body@example.test', password: examplePassword, passwordHash: 'injected' },
+  null,
+])('rejects invalid registration input %# before writing to the database', async (payload) => {
+  const before = await database!.user.count();
+  const response = await inject({ method: 'POST', url: '/api/v1/auth/register', headers: { 'content-type': 'application/json' }, payload: JSON.stringify(payload) });
+  expect(response.statusCode).toBe(400);
+  expect(response.json()).toEqual({ error: { code: 'VALIDATION_ERROR', message: 'Request validation failed', details: [] } });
+  expect(await database!.user.count()).toBe(before);
+});
+
+it('accepts a password at the minimum Unicode length', async () => {
+  const password = '🔐'.repeat(15);
+  const response = await inject({ method: 'POST', url: '/api/v1/auth/register', payload: { email: 'unicode@example.test', password } });
+  expect(response.statusCode).toBe(201);
+  const stored = await database!.user.findUniqueOrThrow({ where: { email: 'unicode@example.test' } });
+  expect(await verify(stored.passwordHash, password)).toBe(true);
+});
+
+it('handles concurrent registrations of the same normalized email as 201 and 409', async () => {
+  const responses = await Promise.all([' Race@Example.Test ', 'race@example.test'].map((email) => inject({
+    method: 'POST', url: '/api/v1/auth/register', payload: { email, password: examplePassword },
+  })));
+  expect(responses.map((response) => response.statusCode).sort()).toEqual([201, 409]);
+  expect(responses.find((response) => response.statusCode === 409)!.json()).toEqual({
+    error: { code: 'EMAIL_ALREADY_EXISTS', message: 'Email is already registered', details: [] },
+  });
+  expect(await database!.user.count({ where: { email: 'race@example.test' } })).toBe(1);
+});
+
+it('rejects oversized registration bodies', async () => {
+  const response = await inject({ method: 'POST', url: '/api/v1/auth/register', payload: { email: 'large@example.test', password: 'x'.repeat(9000) } });
+  expect(response.statusCode).toBe(413);
+  expect(response.json().error.code).toBe('REQUEST_ERROR');
+});
+
+it('does not expose database errors or credentials in response or error logs', async () => {
+  const marker = 'private-query-and-password-data';
+  const createSpy = vi.spyOn(database!.user, 'create').mockRejectedValueOnce(new Error(marker));
+  const logSpy = vi.spyOn(app!.log, 'error');
+  try {
+    const response = await inject({ method: 'POST', url: '/api/v1/auth/register', payload: { email: 'failure@example.test', password: examplePassword } });
+    expect(response.statusCode).toBe(500);
+    expect(response.json()).toEqual({ error: { code: 'INTERNAL_ERROR', message: 'Internal server error', details: [] } });
+    expect(logSpy).toHaveBeenCalledWith({ errorType: 'Error' }, 'Unhandled request error');
+    expect(JSON.stringify(logSpy.mock.calls)).not.toContain(marker);
+    expect(JSON.stringify(logSpy.mock.calls)).not.toContain(examplePassword);
+    expect(await database!.user.count({ where: { email: 'failure@example.test' } })).toBe(0);
+  } finally {
+    createSpy.mockRestore();
+    logSpy.mockRestore();
+  }
+});
+
+function readSessionCookie(response: { headers: { 'set-cookie'?: string | string[] } }) {
+  expect(typeof response.headers['set-cookie']).toBe('string');
+  return String(response.headers['set-cookie']).split(';')[0]!;
+}
+
+async function createAccount(email: string) {
+  const response = await inject({ method: 'POST', url: '/api/v1/auth/register', payload: { email, password: examplePassword } });
+  expect(response.statusCode).toBe(201);
+  return response.json().user as { id: string; email: string; createdAt: string };
+}
+
+function login(email: string, password = examplePassword, cookie?: string) {
+  return inject({ method: 'POST', url: '/api/v1/auth/login', payload: { email, password }, headers: cookie ? { cookie } : {} });
+}
+
+it('logs in with a protected cookie and persists only the SHA-256 token hash', async () => {
+  const user = await createAccount('session-success@example.test');
+  const response = await login(' Session-Success@Example.Test ');
+  expect(response.statusCode).toBe(200);
+  expect(response.json()).toEqual({ user });
+  expect(response.headers['cache-control']).toBe('no-store');
+  const header = String(response.headers['set-cookie']);
+  expect(header).toContain('HttpOnly');
+  expect(header).toContain('SameSite=Lax');
+  expect(header).toContain('Path=/');
+  expect(header).toContain('Max-Age=604800');
+  expect(header).not.toContain('Domain=');
+  expect(header).not.toContain('Secure');
+  const cookie = readSessionCookie(response);
+  const token = cookie.slice(cookie.indexOf('=') + 1);
+  expect(token).toMatch(/^[0-9a-f]{64}$/);
+  const tokenHash = createHash('sha256').update(token).digest('hex');
+  const stored = await database!.session.findUniqueOrThrow({ where: { tokenHash } });
+  expect(stored.tokenHash).not.toBe(token);
+  expect(stored.userId).toBe(user.id);
+  expect(stored.expiresAt.getTime()).toBeGreaterThan(Date.now() + 6 * 24 * 60 * 60 * 1000);
+  expect(response.body).not.toContain(token);
+  expect(response.body).not.toContain(tokenHash);
+  const me = await inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie } });
+  expect(me.statusCode).toBe(200);
+  expect(me.headers['cache-control']).toBe('no-store');
+  expect(me.json()).toEqual({ user });
+});
+
+it('returns the same 401 for an unknown email and an incorrect password without creating sessions', async () => {
+  await createAccount('wrong-password@example.test');
+  const before = await database!.session.count();
+  const wrong = await login('wrong-password@example.test', 'incorrect password');
+  const unknown = await login('unknown-account@example.test', 'incorrect password');
+  for (const response of [wrong, unknown]) {
+    expect(response.statusCode).toBe(401);
+    expect(response.headers['set-cookie']).toBeUndefined();
+    expect(response.json()).toEqual({ error: { code: 'INVALID_CREDENTIALS', message: 'Invalid email or password', details: [] } });
+  }
+  expect(await database!.session.count()).toBe(before);
+});
+
+it.each([
+  { email: 'bad', password: examplePassword },
+  { email: 'valid@example.test', password: 123 },
+  { email: 'valid@example.test', password: '' },
+  { email: 'valid@example.test', password: 'x'.repeat(129) },
+  { email: 'valid@example.test', password: examplePassword, userId: 'claimed-owner' },
+])('rejects malformed login input %# without creating sessions', async (payload) => {
+  const before = await database!.session.count();
+  const response = await inject({ method: 'POST', url: '/api/v1/auth/login', payload });
+  expect(response.statusCode).toBe(400);
+  expect(await database!.session.count()).toBe(before);
+});
+
+it.each([undefined, 'voiceinvoice_session=malformed', `voiceinvoice_session=${'0'.repeat(64)}`])('rejects absent or invalid session cookies %#', async (cookie) => {
+  const response = await inject({ method: 'GET', url: '/api/v1/auth/me', headers: cookie ? { cookie } : {} });
+  expect(response.statusCode).toBe(401);
+  expect(response.json()).toEqual({ error: { code: 'UNAUTHENTICATED', message: 'Authentication required', details: [] } });
+});
+
+it('rejects expired sessions based on server-side expiry and clears the cookie', async () => {
+  const user = await createAccount('expired-session@example.test');
+  const cookie = readSessionCookie(await login(user.email));
+  await database!.session.updateMany({ where: { userId: user.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
+  const response = await inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie } });
+  expect(response.statusCode).toBe(401);
+  expect(String(response.headers['set-cookie'])).toContain('Expires=Thu, 01 Jan 1970');
+});
+
+it('rotates an existing same-user session atomically on login', async () => {
+  const user = await createAccount('rotated-session@example.test');
+  const oldCookie = readSessionCookie(await login(user.email));
+  const newCookie = readSessionCookie(await login(user.email, examplePassword, oldCookie));
+  expect(newCookie).not.toBe(oldCookie);
+  expect(await database!.session.count({ where: { userId: user.id } })).toBe(1);
+  expect((await inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie: oldCookie } })).statusCode).toBe(401);
+  expect((await inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie: newCookie } })).json()).toEqual({ user });
+});
+
+it('keeps two users isolated and ignores attempts to claim another user identity', async () => {
+  const userA = await createAccount('isolated-a@example.test');
+  const userB = await createAccount('isolated-b@example.test');
+  const cookieA = readSessionCookie(await login(userA.email));
+  const cookieB = readSessionCookie(await login(userB.email, examplePassword, cookieA));
+  expect(cookieA).not.toBe(cookieB);
+  for (const [cookie, user] of [[cookieA, userA], [cookieB, userB]] as const) {
+    expect((await inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie } })).json()).toEqual({ user });
+  }
+  expect((await inject({ method: 'GET', url: `/api/v1/auth/me?userId=${userB.id}`, headers: { cookie: cookieA } })).statusCode).toBe(400);
+});
+
+it('retains sessions across application instances using the same database', async () => {
+  const user = await createAccount('persistent-session@example.test');
+  const cookie = readSessionCookie(await login(user.email));
+  const restartedApp = buildApp({ logger: false, database, secureCookies: false });
+  try {
+    const response = await restartedApp.inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie } });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ user });
+  } finally {
+    await restartedApp.close();
+  }
+});
+
+it('sets Secure for production cookie configuration', async () => {
+  const user = await createAccount('secure-session@example.test');
+  const productionApp = buildApp({ logger: false, database, secureCookies: true });
+  try {
+    const response = await productionApp.inject({ method: 'POST', headers: { origin: trustedOrigin }, url: '/api/v1/auth/login', payload: { email: user.email, password: examplePassword } });
+    expect(response.statusCode).toBe(200);
+    expect(String(response.headers['set-cookie'])).toContain('Secure');
+  } finally {
+    await productionApp.close();
+  }
+});
+
+it('denies access when a session has been removed from the database', async () => {
+  const user = await createAccount('removed-session@example.test');
+  const cookie = readSessionCookie(await login(user.email));
+  await database!.session.deleteMany({ where: { userId: user.id } });
+  expect((await inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie } })).statusCode).toBe(401);
+});
+
+it('logs out only the presented session, clears the cookie and rejects a copied token', async () => {
+  const userA = await createAccount('logout-a@example.test');
+  const userB = await createAccount('logout-b@example.test');
+  const cookieA = readSessionCookie(await login(userA.email));
+  const otherCookieA = readSessionCookie(await login(userA.email));
+  const cookieB = readSessionCookie(await login(userB.email));
+  const response = await inject({ method: 'POST', url: '/api/v1/auth/logout', headers: { cookie: cookieA } });
+  expect(response.statusCode).toBe(204);
+  expect(response.body).toBe('');
+  expect(response.headers['cache-control']).toBe('no-store');
+  const cleared = String(response.headers['set-cookie']);
+  expect(cleared).toContain('voiceinvoice_session=;');
+  expect(cleared).toContain('Expires=Thu, 01 Jan 1970');
+  expect(cleared).toContain('Path=/');
+  expect(cleared).toContain('HttpOnly');
+  expect(cleared).toContain('SameSite=Lax');
+  expect((await inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie: cookieA } })).statusCode).toBe(401);
+  expect((await inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie: otherCookieA } })).json()).toEqual({ user: userA });
+  expect((await inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie: cookieB } })).json()).toEqual({ user: userB });
+  expect(await database!.session.count({ where: { userId: userA.id } })).toBe(1);
+  expect((await inject({ method: 'POST', url: '/api/v1/auth/logout', headers: { cookie: cookieA } })).statusCode).toBe(204);
+});
+
+it.each([undefined, 'voiceinvoice_session=malformed', `voiceinvoice_session=${'0'.repeat(64)}`])('allows idempotent logout without a valid session %#', async (cookie) => {
+  const before = await database!.session.count();
+  const response = await inject({ method: 'POST', url: '/api/v1/auth/logout', headers: cookie ? { cookie } : {} });
+  expect(response.statusCode).toBe(204);
+  expect(await database!.session.count()).toBe(before);
+});
+
+it('cleans up an expired session on logout', async () => {
+  const user = await createAccount('logout-expired@example.test');
+  const cookie = readSessionCookie(await login(user.email));
+  await database!.session.updateMany({ where: { userId: user.id }, data: { expiresAt: new Date(0) } });
+  expect((await inject({ method: 'POST', url: '/api/v1/auth/logout', headers: { cookie } })).statusCode).toBe(204);
+  expect(await database!.session.count({ where: { userId: user.id } })).toBe(0);
+});
+
+it('does not permit logout via GET', async () => {
+  const user = await createAccount('get-logout@example.test');
+  const cookie = readSessionCookie(await login(user.email));
+  expect((await inject({ method: 'GET', url: '/api/v1/auth/logout', headers: { cookie } })).statusCode).toBe(404);
+  expect((await inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie } })).statusCode).toBe(200);
+});
+
+it('does not report successful logout if revocation in the database failed', async () => {
+  const user = await createAccount('failed-logout@example.test');
+  const cookie = readSessionCookie(await login(user.email));
+  const spy = vi.spyOn(database!.session, 'deleteMany').mockRejectedValueOnce(new Error('private database failure'));
+  try {
+    const response = await inject({ method: 'POST', url: '/api/v1/auth/logout', headers: { cookie } });
+    expect(response.statusCode).toBe(500);
+    expect(response.headers['set-cookie']).toBeUndefined();
+    expect(response.body).not.toContain('private database failure');
+    expect((await inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie } })).statusCode).toBe(200);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it('blocks forged register/login/logout requests without changing users or sessions', async () => {
+  const user = await createAccount('csrf-account@example.test');
+  const cookie = readSessionCookie(await login(user.email));
+  const usersBefore = await database!.user.count();
+  const sessionsBefore = await database!.session.count();
+  for (const path of ['register', 'login', 'logout']) {
+    for (const headers of [{ cookie }, { cookie, origin: 'https://attacker.example' }, { cookie, origin: trustedOrigin, 'sec-fetch-site': 'cross-site' }]) {
+      const response = await app!.inject({ method: 'POST', url: `/api/v1/auth/${path}`, headers, payload: path === 'logout' ? undefined : { email: 'csrf-unwanted@example.test', password: examplePassword } });
+      expect(response.statusCode).toBe(403);
+      expect(response.headers['set-cookie']).toBeUndefined();
+    }
+  }
+  expect(await database!.user.count()).toBe(usersBefore);
+  expect(await database!.session.count()).toBe(sessionsBefore);
+  expect((await inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie } })).json()).toEqual({ user });
+});
+
+it('clears production cookies with Secure on logout', async () => {
+  const user = await createAccount('secure-logout@example.test');
+  const cookie = readSessionCookie(await login(user.email));
+  const productionApp = buildApp({ logger: false, database, secureCookies: true });
+  try {
+    const response = await productionApp.inject({ method: 'POST', url: '/api/v1/auth/logout', headers: { origin: trustedOrigin, cookie } });
+    expect(response.statusCode).toBe(204);
+    expect(String(response.headers['set-cookie'])).toContain('Secure');
+  } finally {
+    await productionApp.close();
+  }
+});
