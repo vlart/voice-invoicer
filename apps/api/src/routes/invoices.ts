@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { createDatabase } from '../database.js';
 import { protectWithSession } from '../auth/session.js';
-import { Currency } from '../generated/prisma/client.js';
+import { Currency, InvoiceStatus } from '../generated/prisma/client.js';
 import type { Prisma } from '../generated/prisma/client.js';
 
 const maxMoneyMinor = 9223372036854775807n;
@@ -11,8 +11,11 @@ const moneySchema = {
   // Exclude all non-digits, including the final newline allowed by a regex $ anchor.
   not: { pattern: '[^0-9]' },
 };
-const invoiceSelect = {
+const invoiceSummarySelect = {
   id: true, customerId: true, currency: true, status: true, totalMinor: true, createdAt: true, number: true, finalizedAt: true,
+} as const;
+const invoiceSelect = {
+  ...invoiceSummarySelect,
   lines: {
     orderBy: { position: 'asc' },
     select: { id: true, position: true, description: true, quantity: true, unitPriceMinor: true, lineTotalMinor: true },
@@ -21,11 +24,17 @@ const invoiceSelect = {
 
 type PublicInvoice = Prisma.InvoiceGetPayload<{ select: typeof invoiceSelect }>;
 
-function serializeInvoice(invoice: PublicInvoice) {
-  return { invoice: {
+function serializeInvoiceSummary(invoice: Prisma.InvoiceGetPayload<{ select: typeof invoiceSummarySelect }>) {
+  return {
     id: invoice.id, customerId: invoice.customerId, currency: invoice.currency, status: invoice.status,
     totalMinor: invoice.totalMinor.toString(), createdAt: invoice.createdAt,
     number: invoice.number, finalizedAt: invoice.finalizedAt,
+  };
+}
+
+function serializeInvoice(invoice: PublicInvoice) {
+  return { invoice: {
+    ...serializeInvoiceSummary(invoice),
     lines: invoice.lines.map(line => ({
       id: line.id, position: line.position, description: line.description, quantity: line.quantity,
       unitPriceMinor: line.unitPriceMinor.toString(), lineTotalMinor: line.lineTotalMinor.toString(),
@@ -33,18 +42,26 @@ function serializeInvoice(invoice: PublicInvoice) {
   } };
 }
 
+const invoiceSummarySchema = {
+  type: 'object', additionalProperties: false,
+  required: ['id', 'customerId', 'currency', 'status', 'totalMinor', 'createdAt', 'number', 'finalizedAt'],
+  properties: {
+    id: { type: 'string', format: 'uuid' }, customerId: { type: 'string', format: 'uuid' },
+    currency: { type: 'string', enum: Object.values(Currency) }, status: { type: 'string', enum: Object.values(InvoiceStatus) },
+    number: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+    finalizedAt: { anyOf: [{ type: 'string', format: 'date-time' }, { type: 'null' }] },
+    totalMinor: moneySchema, createdAt: { type: 'string', format: 'date-time' },
+  },
+};
+
 const invoiceResponseSchema = {
   type: 'object', additionalProperties: false, required: ['invoice'],
   properties: {
     invoice: {
-      type: 'object', additionalProperties: false,
-      required: ['id', 'customerId', 'currency', 'status', 'totalMinor', 'createdAt', 'lines', 'number', 'finalizedAt'],
+      ...invoiceSummarySchema,
+      required: [...invoiceSummarySchema.required, 'lines'],
       properties: {
-        id: { type: 'string', format: 'uuid' }, customerId: { type: 'string', format: 'uuid' },
-        currency: { type: 'string', enum: Object.values(Currency) }, status: { type: 'string', const: 'draft' },
-        number: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-        finalizedAt: { anyOf: [{ type: 'string', format: 'date-time' }, { type: 'null' }] },
-        totalMinor: moneySchema, createdAt: { type: 'string', format: 'date-time' },
+        ...invoiceSummarySchema.properties,
         lines: {
           type: 'array', items: {
             type: 'object', additionalProperties: false,
@@ -90,6 +107,9 @@ class InvoiceUnavailable extends Error {}
 class InvoiceNotEditable extends Error {}
 class InvoiceAlreadyFinalized extends Error {}
 class InvoiceNotFinalizable extends Error {}
+class InvoiceAlreadySent extends Error {}
+class InvoiceNotSendable extends Error {}
+class InvoiceNotPayable extends Error {}
 
 async function lockInvoice(tx: Prisma.TransactionClient, id: string, ownerId: string) {
   const [invoice] = await tx.$queryRaw<{ id: string; status: string; finalizedAt: Date | null }[]>`
@@ -123,6 +143,43 @@ function calculateDraft(body: DraftInput) {
 
 export async function registerInvoiceRoutes(app: FastifyInstance, database: ReturnType<typeof createDatabase>) {
   protectWithSession(app, database);
+  app.get<{ Querystring: { limit?: string; cursor?: string } }>('/api/v1/invoices', {
+    schema: {
+      querystring: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          limit: { type: 'string', maxLength: 3, pattern: '^(100|[1-9][0-9]?)$', not: { pattern: '[^0-9]' } },
+          cursor: { type: 'string', format: 'uuid' },
+        },
+      },
+      response: {
+        200: {
+          type: 'object', additionalProperties: false, required: ['invoices', 'nextCursor'],
+          properties: {
+            invoices: { type: 'array', maxItems: 100, items: invoiceSummarySchema },
+            nextCursor: { type: ['string', 'null'], format: 'uuid' },
+          },
+        },
+      },
+    },
+  }, async request => {
+    const limit = Number(request.query.limit ?? '20');
+    const rows = await database.invoice.findMany({
+      where: {
+        ownerId: request.authenticatedUserId!,
+        ...(request.query.cursor ? { id: { gt: request.query.cursor } } : {}),
+      },
+      orderBy: { id: 'asc' },
+      take: limit + 1,
+      select: invoiceSummarySelect,
+    });
+    const invoices = rows.slice(0, limit);
+    return {
+      invoices: invoices.map(serializeInvoiceSummary),
+      nextCursor: rows.length > limit ? invoices[invoices.length - 1]!.id : null,
+    };
+  });
+
   app.get<{ Params: { id: string }; Querystring: Record<string, never> }>('/api/v1/invoices/:id', {
     schema: {
       params: { type: 'object', required: ['id'], properties: { id: { type: 'string', format: 'uuid' } } },
@@ -262,6 +319,83 @@ export async function registerInvoiceRoutes(app: FastifyInstance, database: Retu
       }
       if (error instanceof InvoiceNotFinalizable) {
         return reply.code(409).send({ error: { code: 'INVOICE_NOT_FINALIZABLE', message: 'Invoice cannot be finalized', details: [] } });
+      }
+      throw error;
+    }
+  });
+
+  app.post<{ Params: { id: string }; Querystring: Record<string, never>; Body: Record<string, never> | undefined }>('/api/v1/invoices/:id/mark-sent', {
+    bodyLimit: 1024,
+    preValidation: async request => {
+      if (request.body === undefined) request.body = {};
+    },
+    schema: {
+      params: { type: 'object', required: ['id'], properties: { id: { type: 'string', format: 'uuid' } } },
+      querystring: { type: 'object', additionalProperties: false, properties: {} },
+      body: { type: 'object', additionalProperties: false, properties: {} },
+      response: { 200: invoiceResponseSchema },
+    },
+  }, async (request, reply) => {
+    const ownerId = request.authenticatedUserId!;
+    try {
+      const invoice = await database.$transaction(async tx => {
+        const locked = await lockInvoice(tx, request.params.id, ownerId);
+        if (locked.status === 'sent') throw new InvoiceAlreadySent();
+        if (locked.status !== 'draft' || locked.finalizedAt === null) throw new InvoiceNotSendable();
+        return tx.invoice.update({
+          where: { id: locked.id, ownerId },
+          data: { status: 'sent' },
+          select: invoiceSelect,
+        });
+      });
+      return serializeInvoice(invoice);
+    } catch (error) {
+      if (error instanceof InvoiceUnavailable) {
+        return reply.code(404).send({ error: { code: 'INVOICE_NOT_FOUND', message: 'Invoice not found', details: [] } });
+      }
+      if (error instanceof InvoiceAlreadySent) {
+        return reply.code(409).send({ error: { code: 'INVOICE_ALREADY_SENT', message: 'Invoice is already sent', details: [] } });
+      }
+      if (error instanceof InvoiceNotSendable) {
+        return reply.code(409).send({ error: { code: 'INVOICE_NOT_SENDABLE', message: 'Invoice cannot be marked as sent', details: [] } });
+      }
+      throw error;
+    }
+  });
+
+  app.post<{ Params: { id: string }; Querystring: Record<string, never>; Body: Record<string, never> | undefined }>('/api/v1/invoices/:id/mark-paid', {
+    bodyLimit: 1024,
+    preValidation: async request => {
+      if (request.body === undefined) request.body = {};
+    },
+    schema: {
+      params: { type: 'object', required: ['id'], properties: { id: { type: 'string', format: 'uuid' } } },
+      querystring: { type: 'object', additionalProperties: false, properties: {} },
+      body: { type: 'object', additionalProperties: false, properties: {} },
+      response: { 200: invoiceResponseSchema },
+    },
+  }, async (request, reply) => {
+    const ownerId = request.authenticatedUserId!;
+    try {
+      const invoice = await database.$transaction(async tx => {
+        const locked = await lockInvoice(tx, request.params.id, ownerId);
+        if (locked.status === 'paid') {
+          return tx.invoice.findUniqueOrThrow({ where: { id: locked.id, ownerId }, select: invoiceSelect });
+        }
+        if (locked.status !== 'sent') throw new InvoiceNotPayable();
+        return tx.invoice.update({
+          where: { id: locked.id, ownerId },
+          data: { status: 'paid' },
+          select: invoiceSelect,
+        });
+      });
+      return serializeInvoice(invoice);
+    } catch (error) {
+      if (error instanceof InvoiceUnavailable) {
+        return reply.code(404).send({ error: { code: 'INVOICE_NOT_FOUND', message: 'Invoice not found', details: [] } });
+      }
+      if (error instanceof InvoiceNotPayable) {
+        return reply.code(409).send({ error: { code: 'INVOICE_NOT_PAYABLE', message: 'Invoice cannot be marked as paid', details: [] } });
       }
       throw error;
     }
