@@ -580,7 +580,7 @@ it.each(['MDL', 'EUR', 'USD'])('creates an atomic draft in %s with server-calcul
   expect(response.statusCode).toBe(201);
   expect(response.headers['cache-control']).toBe('no-store');
   const invoice = response.json().invoice;
-  expect(Object.keys(invoice).sort()).toEqual(['createdAt', 'currency', 'customerId', 'id', 'lines', 'status', 'totalMinor']);
+  expect(Object.keys(invoice).sort()).toEqual(['createdAt', 'currency', 'customerId', 'finalizedAt', 'id', 'lines', 'number', 'status', 'totalMinor']);
   expect(invoice).toMatchObject({ customerId: context.customerId, currency, status: 'draft', totalMinor: '4202' });
   expect(invoice.lines.map((line: { position: number; description: string; lineTotalMinor: string }) => [line.position, line.description, line.lineTotalMinor])).toEqual([[0, 'Work', '3702'], [1, 'Material', '500']]);
   expect(invoice.lines[0].unitPriceMinor).toBe('1234');
@@ -733,7 +733,7 @@ it.each(['MDL', 'EUR', 'USD'])('reads the owners saved %s draft with the same pu
   expect(response.statusCode).toBe(200);
   expect(response.headers['cache-control']).toBe('no-store');
   expect(response.json()).toEqual(created.json());
-  expect(Object.keys(response.json().invoice).sort()).toEqual(['createdAt', 'currency', 'customerId', 'id', 'lines', 'status', 'totalMinor']);
+  expect(Object.keys(response.json().invoice).sort()).toEqual(['createdAt', 'currency', 'customerId', 'finalizedAt', 'id', 'lines', 'number', 'status', 'totalMinor']);
   expect(Object.keys(response.json().invoice.lines[0]).sort()).toEqual(['description', 'id', 'lineTotalMinor', 'position', 'quantity', 'unitPriceMinor']);
 });
 
@@ -808,4 +808,341 @@ it.each(['ownerId=claimed-owner', 'include=owner'])('rejects ownership or data-e
   const response = await inject({ method: 'GET', url: `/api/v1/invoices/${created.json().invoice.id}?${query}`, headers: { cookie: context.cookie } });
   expect(response.statusCode).toBe(400);
   expect(response.json().error.code).toBe('VALIDATION_ERROR');
+});
+
+
+async function editableDraft(label: string) {
+  const context = await draftContext(label);
+  const created = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: context.cookie }, payload: draftInput(context.customerId) });
+  expect(created.statusCode).toBe(201);
+  return { ...context, original: created.json().invoice, url: `/api/v1/invoices/${created.json().invoice.id}` };
+}
+
+async function storedDraft(id: string) {
+  return database!.invoice.findUniqueOrThrow({ where: { id }, include: { lines: { orderBy: { position: 'asc' } } } });
+}
+
+it.each(['MDL', 'EUR', 'USD'])('replaces a draft in %s, recalculates exact amounts and persists the GET result', async currency => {
+  const c = await editableDraft('edit-' + currency);
+  const customer = await inject({ method: 'POST', url: '/api/v1/customers', headers: { cookie: c.cookie }, payload: { name: 'Replacement customer' } });
+  const response = await inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload: {
+    customerId: customer.json().customer.id, currency, lines: [
+      { description: '  Exact work  ', quantity: 1, unitPriceMinor: '9007199254740993' },
+      { description: 'Extra', quantity: 3, unitPriceMinor: '2' },
+      { description: 'Free', quantity: 1000000, unitPriceMinor: '0' },
+    ],
+  } });
+  expect(response.statusCode).toBe(200);
+  expect(response.headers['cache-control']).toBe('no-store');
+  const invoice = response.json().invoice;
+  expect(invoice).toMatchObject({ id: c.original.id, createdAt: c.original.createdAt, status: 'draft', customerId: customer.json().customer.id, currency, totalMinor: '9007199254740999' });
+  expect(invoice.lines.map((l: { position: number; description: string; lineTotalMinor: string }) => [l.position, l.description, l.lineTotalMinor])).toEqual([[0, 'Exact work', '9007199254740993'], [1, 'Extra', '6'], [2, 'Free', '0']]);
+  expect(await database!.invoiceLine.count({ where: { id: { in: c.original.lines.map((l: { id: string }) => l.id) } } })).toBe(0);
+  const stored = await storedDraft(c.original.id);
+  expect(stored.ownerId).toBe(c.user.id);
+  expect(stored.totalMinor).toBe(9007199254740999n);
+  expect(stored.lines.reduce((sum, l) => sum + l.lineTotalMinor, 0n)).toBe(stored.totalMinor);
+  const read = await inject({ method: 'GET', url: c.url, headers: { cookie: c.cookie } });
+  expect(read.json()).toEqual(response.json());
+});
+
+it('adds and removes draft lines across repeated saves including BIGINT max and zero', async () => {
+  const c = await editableDraft('edit-boundaries');
+  for (const lines of [
+    Array.from({ length: 100 }, () => draftLine({ unitPriceMinor: '0' })),
+    [draftLine({ unitPriceMinor: '9223372036854775807' })],
+    [draftLine({ unitPriceMinor: '0' })],
+  ]) {
+    const response = await inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload: { ...draftInput(c.customerId), lines } });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().invoice.lines).toHaveLength(lines.length);
+    expect(response.json().invoice.totalMinor).toBe(lines[0]!.unitPriceMinor);
+    expect((await storedDraft(c.original.id)).lines).toHaveLength(lines.length);
+  }
+});
+
+it('hides foreign invoices in both directions and rejects foreign or absent customers without changes', async () => {
+  const a = await editableDraft('edit-owner-a');
+  const b = await editableDraft('edit-owner-b');
+  const beforeA = await storedDraft(a.original.id);
+  const beforeB = await storedDraft(b.original.id);
+  let absent;
+  for (const [actor, url] of [[a, b.url], [b, a.url], [a, '/api/v1/invoices/00000000-0000-4000-8000-000000000000']] as const) {
+    const response = await inject({ method: 'PATCH', url, headers: { cookie: actor.cookie }, payload: draftInput(actor.customerId) });
+    expect(response.statusCode).toBe(404);
+    expect(response.json()).toEqual({ error: { code: 'INVOICE_NOT_FOUND', message: 'Invoice not found', details: [] } });
+    expect(response.headers['cache-control']).toBe('no-store');
+  }
+  for (const customerId of [b.customerId, '00000000-0000-4000-8000-000000000000']) {
+    const response = await inject({ method: 'PATCH', url: a.url, headers: { cookie: a.cookie }, payload: draftInput(customerId) });
+    expect(response.statusCode).toBe(404);
+    if (absent) expect(response.json()).toEqual(absent);
+    absent = response.json();
+    expect(response.json().error.code).toBe('CUSTOMER_NOT_FOUND');
+  }
+  expect(await storedDraft(a.original.id)).toEqual(beforeA);
+  expect(await storedDraft(b.original.id)).toEqual(beforeB);
+});
+
+it.each(['sent', 'paid'] as const)('rejects editing a %s invoice without changing it', async status => {
+  const c = await editableDraft('edit-status-' + status);
+  await database!.invoice.update({ where: { id: c.original.id }, data: { status } });
+  const before = await storedDraft(c.original.id);
+  const response = await inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload: draftInput(c.customerId) });
+  expect(response.statusCode).toBe(409);
+  expect(response.json().error.code).toBe('INVOICE_NOT_EDITABLE');
+  expect(await storedDraft(c.original.id)).toEqual(before);
+});
+
+it('rejects invalid edit bodies, paths and queries, preserving the original', async () => {
+  const c = await editableDraft('edit-invalid');
+  const before = await storedDraft(c.original.id);
+  for (const patch of [
+    { lines: [] }, { lines: Array.from({ length: 101 }, () => draftLine()) },
+    ...['0.1', '01', '1e2', '-1', '1\n', '99999999999999999999', 100].map(unitPriceMinor => ({ lines: [draftLine({ unitPriceMinor })] })),
+    ...[0, 1.5, '2', 1000001].map(quantity => ({ lines: [draftLine({ quantity })] })),
+    { lines: [draftLine({ description: '  ' })] }, { lines: [draftLine({ lineTotalMinor: '1' })] },
+    { ownerId: c.user.id }, { totalMinor: '1' }, { status: 'paid' }, { number: '1' },
+    { currency: 'GBP' }, { customerId: 'invalid' },
+    { customerId: undefined }, { currency: undefined }, { lines: undefined },
+  ]) {
+    const response = await inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload: { ...draftInput(c.customerId), ...patch } });
+    expect(response.statusCode).toBe(400);
+  }
+  for (const url of ['/api/v1/invoices/invalid', c.url + '?ownerId=' + c.user.id, c.url + '?extra=1']) {
+    expect((await inject({ method: 'PATCH', url, headers: { cookie: c.cookie }, payload: draftInput(c.customerId) })).statusCode).toBe(400);
+  }
+  expect(await storedDraft(c.original.id)).toEqual(before);
+});
+
+it('rejects price, product and sum overflow during editing without changing stored lines', async () => {
+  const c = await editableDraft('edit-overflow');
+  const before = await storedDraft(c.original.id);
+  for (const lines of [
+    [draftLine({ unitPriceMinor: '9223372036854775808' })],
+    [draftLine({ quantity: 2, unitPriceMinor: '9223372036854775807' })],
+    [draftLine({ unitPriceMinor: '9223372036854775807' }), draftLine({ unitPriceMinor: '1' })],
+  ]) {
+    const response = await inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload: { ...draftInput(c.customerId), lines } });
+    expect(response.statusCode).toBe(422);
+    expect(response.json().error.code).toBe('AMOUNT_LIMIT_EXCEEDED');
+    expect(await storedDraft(c.original.id)).toEqual(before);
+  }
+});
+
+it('requires a valid session and trusted Origin before editing', async () => {
+  const c = await editableDraft('edit-session');
+  const before = await storedDraft(c.original.id);
+  const payload = draftInput(c.customerId);
+  for (const cookie of [undefined, 'voiceinvoice_session=' + '0'.repeat(64)]) {
+    expect((await inject({ method: 'PATCH', url: c.url, headers: cookie ? { cookie } : {}, payload })).statusCode).toBe(401);
+  }
+  for (const origin of [undefined, 'null', 'https://attacker.example']) {
+    expect((await app!.inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie, ...(origin ? { origin } : {}) }, payload })).statusCode).toBe(403);
+  }
+  expect((await inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie, 'sec-fetch-site': 'cross-site' }, payload })).statusCode).toBe(403);
+  await database!.session.updateMany({ where: { userId: c.user.id }, data: { expiresAt: new Date(0) } });
+  expect((await inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload })).statusCode).toBe(401);
+  const cookie = readSessionCookie(await login(c.user.email));
+  await database!.session.deleteMany({ where: { userId: c.user.id } });
+  expect((await inject({ method: 'PATCH', url: c.url, headers: { cookie }, payload })).statusCode).toBe(401);
+  expect(await storedDraft(c.original.id)).toEqual(before);
+});
+
+it('rolls back deleted lines, customer, currency and totals if replacement insertion fails', async () => {
+  const c = await editableDraft('edit-rollback');
+  const customer = await inject({ method: 'POST', url: '/api/v1/customers', headers: { cookie: c.cookie }, payload: { name: 'Rollback customer' } });
+  const before = await storedDraft(c.original.id);
+  const count = await database!.invoiceLine.count();
+  await database!.$executeRaw`ALTER TABLE "InvoiceLine" ADD CONSTRAINT "g5_test_line_failure" CHECK ("description" <> 'rollback probe')`;
+  try {
+    const response = await inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload: {
+      customerId: customer.json().customer.id, currency: 'USD', lines: [draftLine(), draftLine({ description: 'rollback probe' })],
+    } });
+    expect(response.statusCode).toBe(500);
+    expect(response.json().error.code).toBe('INTERNAL_ERROR');
+    expect(await storedDraft(c.original.id)).toEqual(before);
+    expect(await database!.invoiceLine.count()).toBe(count);
+  } finally {
+    await database!.$executeRaw`ALTER TABLE "InvoiceLine" DROP CONSTRAINT "g5_test_line_failure"`;
+  }
+});
+
+it('serializes simultaneous edits so persisted contents match one complete successful save', async () => {
+  const c = await editableDraft('edit-parallel');
+  const payloads = [
+    { ...draftInput(c.customerId), currency: 'MDL', lines: [draftLine({ description: 'First', quantity: 2 })] },
+    { ...draftInput(c.customerId), currency: 'USD', lines: [draftLine({ description: 'Second', unitPriceMinor: '9007199254740993' }), draftLine({ description: 'Extra', unitPriceMinor: '1' })] },
+  ];
+  const responses = await Promise.all(payloads.map(payload => inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload })));
+  expect(responses.map(r => r.statusCode)).toEqual([200, 200]);
+  const read = await inject({ method: 'GET', url: c.url, headers: { cookie: c.cookie } });
+  expect(responses.map(r => r.json())).toContainEqual(read.json());
+  const stored = await storedDraft(c.original.id);
+  expect(stored.lines.reduce((sum, l) => sum + l.lineTotalMinor, 0n)).toBe(stored.totalMinor);
+});
+
+
+async function invoiceSequence(ownerId: string) {
+  return (await database!.user.findUniqueOrThrow({ where: { id: ownerId }, select: { invoiceSequence: true } })).invoiceSequence;
+}
+
+it('finalizes the saved edited contents, exposes number/time on GET and rejects later changes and repetition', async () => {
+  const c = await editableDraft('finalize');
+  expect(c.original).toMatchObject({ number: null, finalizedAt: null });
+  const edited = await inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload: {
+    ...draftInput(c.customerId), lines: [draftLine({ unitPriceMinor: '9007199254740993' }), draftLine({ quantity: 3, unitPriceMinor: '2' })],
+  } });
+  expect(edited.statusCode).toBe(200);
+  const before = await storedDraft(c.original.id);
+  const response = await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } });
+  expect(response.statusCode).toBe(200);
+  expect(response.headers['cache-control']).toBe('no-store');
+  const invoice = response.json().invoice;
+  expect(invoice).toEqual({ ...edited.json().invoice, number: 'INV-000001', finalizedAt: expect.any(String) });
+  expect(Number.isNaN(Date.parse(invoice.finalizedAt))).toBe(false);
+  expect(invoice.totalMinor).toBe('9007199254740999');
+  const after = await storedDraft(c.original.id);
+  expect(after).toEqual({ ...before, number: 'INV-000001', finalizedAt: new Date(invoice.finalizedAt) });
+  expect(await invoiceSequence(c.user.id)).toBe(1n);
+  const read = await inject({ method: 'GET', url: c.url, headers: { cookie: c.cookie } });
+  expect(read.json()).toEqual(response.json());
+  const repeated = await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie }, payload: {} });
+  expect(repeated.statusCode).toBe(409);
+  expect(repeated.json().error.code).toBe('INVOICE_ALREADY_FINALIZED');
+  const patch = await inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload: { ...draftInput(c.customerId), currency: 'USD' } });
+  expect(patch.statusCode).toBe(409);
+  expect(patch.json().error.code).toBe('INVOICE_NOT_EDITABLE');
+  expect(await storedDraft(c.original.id)).toEqual(after);
+  expect(await invoiceSequence(c.user.id)).toBe(1n);
+});
+
+it('allocates distinct numbers to parallel invoices of one owner and starts independently for another', async () => {
+  const a = await editableDraft('numbers-a');
+  const b = await editableDraft('numbers-b');
+  const another = await inject({ method: 'POST', url: '/api/v1/invoices', headers: { cookie: a.cookie }, payload: draftInput(a.customerId) });
+  expect(another.statusCode).toBe(201);
+  const responses = await Promise.all([a.url, '/api/v1/invoices/' + another.json().invoice.id].map(url => inject({ method: 'POST', url: url + '/finalize', headers: { cookie: a.cookie }, payload: {} })));
+  expect(responses.map(r => r.statusCode)).toEqual([200, 200]);
+  expect(responses.map(r => r.json().invoice.number).sort()).toEqual(['INV-000001', 'INV-000002']);
+  expect(await invoiceSequence(a.user.id)).toBe(2n);
+  const independent = await inject({ method: 'POST', url: b.url + '/finalize', headers: { cookie: b.cookie } });
+  expect(independent.statusCode).toBe(200);
+  expect(independent.json().invoice.number).toBe('INV-000001');
+  expect(await invoiceSequence(b.user.id)).toBe(1n);
+  // The database enforces uniqueness even if the API is bypassed.
+  const winner = responses.find(r => r.json().invoice.number === 'INV-000002')!.json().invoice;
+  await expect(database!.invoice.update({ where: { id: winner.id }, data: { number: 'INV-000001' } })).rejects.toMatchObject({ code: 'P2002' });
+});
+
+it('finalizes the same invoice only once under parallel requests', async () => {
+  const c = await editableDraft('double-finalize');
+  const responses = await Promise.all([1, 2].map(() => inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } })));
+  expect(responses.map(r => r.statusCode).sort()).toEqual([200, 409]);
+  expect(responses.find(r => r.statusCode === 409)!.json().error.code).toBe('INVOICE_ALREADY_FINALIZED');
+  expect(responses.find(r => r.statusCode === 200)!.json().invoice.number).toBe('INV-000001');
+  expect(await invoiceSequence(c.user.id)).toBe(1n);
+});
+
+it('serializes editing and finalization of one invoice without modifying finalized contents', async () => {
+  const c = await editableDraft('edit-finalize-race');
+  const [patch, finalized] = await Promise.all([
+    inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload: { ...draftInput(c.customerId), currency: 'USD', lines: [draftLine({ quantity: 7, unitPriceMinor: '123' })] } }),
+    inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } }),
+  ]);
+  expect(finalized.statusCode).toBe(200);
+  expect([200, 409]).toContain(patch.statusCode);
+  const expected = patch.statusCode === 200 ? patch.json().invoice : c.original;
+  expect(finalized.json().invoice).toEqual({ ...expected, number: 'INV-000001', finalizedAt: expect.any(String) });
+  const read = await inject({ method: 'GET', url: c.url, headers: { cookie: c.cookie } });
+  expect(read.json()).toEqual(finalized.json());
+  expect(await invoiceSequence(c.user.id)).toBe(1n);
+});
+
+it('returns identical foreign/absent 404s for finalization in both owner directions without allocating numbers', async () => {
+  const a = await editableDraft('finalize-owner-a');
+  const b = await editableDraft('finalize-owner-b');
+  const beforeA = await storedDraft(a.original.id);
+  const beforeB = await storedDraft(b.original.id);
+  for (const [actor, url] of [[a, b.url], [b, a.url], [a, '/api/v1/invoices/00000000-0000-4000-8000-000000000000']] as const) {
+    const response = await inject({ method: 'POST', url: url + '/finalize', headers: { cookie: actor.cookie } });
+    expect(response.statusCode).toBe(404);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.json()).toEqual({ error: { code: 'INVOICE_NOT_FOUND', message: 'Invoice not found', details: [] } });
+  }
+  expect(await storedDraft(a.original.id)).toEqual(beforeA);
+  expect(await storedDraft(b.original.id)).toEqual(beforeB);
+  expect(await invoiceSequence(a.user.id)).toBe(0n);
+  expect(await invoiceSequence(b.user.id)).toBe(0n);
+});
+
+it('rejects finalization with invalid input, session or Origin without changing invoice/counter', async () => {
+  const c = await editableDraft('finalize-validation');
+  const before = await storedDraft(c.original.id);
+  for (const payload of [{ number: 'INV-000001' }, { ownerId: c.user.id }, { finalizedAt: new Date().toISOString() }, { totalMinor: '0' }, { status: 'paid' }, { lines: [] }, null, []]) {
+    expect((await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie, 'content-type': 'application/json' }, payload: JSON.stringify(payload) })).statusCode).toBe(400);
+  }
+  for (const url of [c.url + '/finalize?ownerId=' + c.user.id, c.url + '/finalize?extra=1', '/api/v1/invoices/invalid/finalize']) {
+    expect((await inject({ method: 'POST', url, headers: { cookie: c.cookie } })).statusCode).toBe(400);
+  }
+  for (const cookie of [undefined, 'voiceinvoice_session=' + '0'.repeat(64)]) {
+    expect((await inject({ method: 'POST', url: c.url + '/finalize', headers: cookie ? { cookie } : {} })).statusCode).toBe(401);
+  }
+  for (const origin of [undefined, 'null', 'https://attacker.example']) {
+    expect((await app!.inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie, ...(origin ? { origin } : {}) } })).statusCode).toBe(403);
+  }
+  expect((await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie, 'sec-fetch-site': 'cross-site' } })).statusCode).toBe(403);
+  await database!.session.updateMany({ where: { userId: c.user.id }, data: { expiresAt: new Date(0) } });
+  expect((await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } })).statusCode).toBe(401);
+  const cookie = readSessionCookie(await login(c.user.email));
+  await database!.session.deleteMany({ where: { userId: c.user.id } });
+  expect((await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie } })).statusCode).toBe(401);
+  expect(await storedDraft(c.original.id)).toEqual(before);
+  expect(await invoiceSequence(c.user.id)).toBe(0n);
+});
+
+it.each(['sent', 'paid'] as const)('rejects finalization in %s status without allocating a number', async status => {
+  const c = await editableDraft('finalize-status-' + status);
+  await database!.invoice.update({ where: { id: c.original.id }, data: { status } });
+  const before = await storedDraft(c.original.id);
+  const response = await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } });
+  expect(response.statusCode).toBe(409);
+  expect(response.json().error.code).toBe('INVOICE_NOT_FINALIZABLE');
+  expect(await storedDraft(c.original.id)).toEqual(before);
+  expect(await invoiceSequence(c.user.id)).toBe(0n);
+});
+
+it('rejects finalization of an empty invoice', async () => {
+  const c = await editableDraft('finalize-empty');
+  await database!.invoiceLine.deleteMany({ where: { invoiceId: c.original.id } });
+  const response = await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } });
+  expect(response.statusCode).toBe(409);
+  expect(response.json().error.code).toBe('INVOICE_NOT_FINALIZABLE');
+  expect(await invoiceSequence(c.user.id)).toBe(0n);
+});
+
+it('rolls back the allocated counter and invoice fields when finalization fails to save', async () => {
+  const c = await editableDraft('finalize-rollback');
+  const before = await storedDraft(c.original.id);
+  await database!.$executeRaw`ALTER TABLE "Invoice" ADD CONSTRAINT "g5_test_finalize_failure" CHECK ("number" IS NULL) NOT VALID`;
+  try {
+    const response = await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } });
+    expect(response.statusCode).toBe(500);
+    expect(response.json().error.code).toBe('INTERNAL_ERROR');
+    expect(await storedDraft(c.original.id)).toEqual(before);
+    expect(await invoiceSequence(c.user.id)).toBe(0n);
+  } finally {
+    await database!.$executeRaw`ALTER TABLE "Invoice" DROP CONSTRAINT "g5_test_finalize_failure"`;
+  }
+  const retry = await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } });
+  expect(retry.statusCode).toBe(200);
+  expect(retry.json().invoice.number).toBe('INV-000001');
+});
+
+it('enforces paired number/finalizedAt and a nonnegative counter in PostgreSQL', async () => {
+  const c = await editableDraft('finalize-constraints');
+  await expect(database!.invoice.update({ where: { id: c.original.id }, data: { number: 'INV-000001' } })).rejects.toThrow();
+  await expect(database!.invoice.update({ where: { id: c.original.id }, data: { finalizedAt: new Date() } })).rejects.toThrow();
+  await expect(database!.user.update({ where: { id: c.user.id }, data: { invoiceSequence: -1n } })).rejects.toThrow();
+  expect(await invoiceSequence(c.user.id)).toBe(0n);
 });
