@@ -16,6 +16,7 @@ model User {
   sessions     Session[]
   customers    Customer[]
   invoices     Invoice[]
+  invoiceSequence BigInt @default(0)
 }
 
 model Session {
@@ -62,8 +63,12 @@ model Invoice {
   currency   Currency
   status     InvoiceStatus @default(draft)
   totalMinor BigInt
+  number     String?       @db.VarChar(32)
+  finalizedAt DateTime?    @db.Timestamptz(3)
   createdAt  DateTime      @default(now()) @db.Timestamptz(3)
   lines      InvoiceLine[]
+
+  @@unique([ownerId, number])
 }
 
 model InvoiceLine {

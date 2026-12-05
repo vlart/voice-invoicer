@@ -12,7 +12,7 @@ const moneySchema = {
   not: { pattern: '[^0-9]' },
 };
 const invoiceSelect = {
-  id: true, customerId: true, currency: true, status: true, totalMinor: true, createdAt: true,
+  id: true, customerId: true, currency: true, status: true, totalMinor: true, createdAt: true, number: true, finalizedAt: true,
   lines: {
     orderBy: { position: 'asc' },
     select: { id: true, position: true, description: true, quantity: true, unitPriceMinor: true, lineTotalMinor: true },
@@ -25,6 +25,7 @@ function serializeInvoice(invoice: PublicInvoice) {
   return { invoice: {
     id: invoice.id, customerId: invoice.customerId, currency: invoice.currency, status: invoice.status,
     totalMinor: invoice.totalMinor.toString(), createdAt: invoice.createdAt,
+    number: invoice.number, finalizedAt: invoice.finalizedAt,
     lines: invoice.lines.map(line => ({
       id: line.id, position: line.position, description: line.description, quantity: line.quantity,
       unitPriceMinor: line.unitPriceMinor.toString(), lineTotalMinor: line.lineTotalMinor.toString(),
@@ -37,10 +38,12 @@ const invoiceResponseSchema = {
   properties: {
     invoice: {
       type: 'object', additionalProperties: false,
-      required: ['id', 'customerId', 'currency', 'status', 'totalMinor', 'createdAt', 'lines'],
+      required: ['id', 'customerId', 'currency', 'status', 'totalMinor', 'createdAt', 'lines', 'number', 'finalizedAt'],
       properties: {
         id: { type: 'string', format: 'uuid' }, customerId: { type: 'string', format: 'uuid' },
         currency: { type: 'string', enum: Object.values(Currency) }, status: { type: 'string', const: 'draft' },
+        number: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+        finalizedAt: { anyOf: [{ type: 'string', format: 'date-time' }, { type: 'null' }] },
         totalMinor: moneySchema, createdAt: { type: 'string', format: 'date-time' },
         lines: {
           type: 'array', items: {
@@ -58,12 +61,65 @@ const invoiceResponseSchema = {
   },
 };
 
+const draftBodySchema = {
+  type: 'object', additionalProperties: false, required: ['customerId', 'currency', 'lines'],
+  properties: {
+    customerId: { type: 'string', format: 'uuid' },
+    currency: { type: 'string', enum: Object.values(Currency) },
+    lines: {
+      type: 'array', minItems: 1, maxItems: 100,
+      items: {
+        type: 'object', additionalProperties: false, required: ['description', 'quantity', 'unitPriceMinor'],
+        properties: {
+          description: { type: 'string', minLength: 1, maxLength: 500 },
+          quantity: { type: 'integer', minimum: 1, maximum: 1000000 },
+          unitPriceMinor: moneySchema,
+        },
+      },
+    },
+  },
+};
+
 type DraftInput = {
   customerId: string;
   currency: Currency;
   lines: { description: string; quantity: number; unitPriceMinor: string }[];
 };
 class CustomerUnavailable extends Error {}
+class InvoiceUnavailable extends Error {}
+class InvoiceNotEditable extends Error {}
+class InvoiceAlreadyFinalized extends Error {}
+class InvoiceNotFinalizable extends Error {}
+
+async function lockInvoice(tx: Prisma.TransactionClient, id: string, ownerId: string) {
+  const [invoice] = await tx.$queryRaw<{ id: string; status: string; finalizedAt: Date | null }[]>`
+    SELECT "id", "status", "finalizedAt" FROM "Invoice"
+    WHERE "id" = ${id}::uuid AND "ownerId" = ${ownerId}::uuid
+    FOR UPDATE`;
+  if (!invoice) throw new InvoiceUnavailable();
+  return invoice;
+}
+
+function trimDescriptions(body: DraftInput | undefined) {
+  if (Array.isArray(body?.lines)) {
+    for (const line of body.lines) {
+      if (line && typeof line.description === 'string') line.description = line.description.trim();
+    }
+  }
+}
+
+function calculateDraft(body: DraftInput) {
+  const lines = body.lines.map((line, position) => {
+    const unitPriceMinor = BigInt(line.unitPriceMinor);
+    return {
+      description: line.description, quantity: line.quantity, unitPriceMinor, position,
+      lineTotalMinor: unitPriceMinor * BigInt(line.quantity),
+    };
+  });
+  const totalMinor = lines.reduce((sum, line) => sum + line.lineTotalMinor, 0n);
+  if (totalMinor > maxMoneyMinor || lines.some(line => line.unitPriceMinor > maxMoneyMinor || line.lineTotalMinor > maxMoneyMinor)) return null;
+  return { lines, totalMinor };
+}
 
 export async function registerInvoiceRoutes(app: FastifyInstance, database: ReturnType<typeof createDatabase>) {
   protectWithSession(app, database);
@@ -87,48 +143,21 @@ export async function registerInvoiceRoutes(app: FastifyInstance, database: Retu
   app.post<{ Body: DraftInput }>('/api/v1/invoices', {
     bodyLimit: 256 * 1024,
     preValidation: async (request) => {
-      if (Array.isArray(request.body?.lines)) {
-        for (const line of request.body.lines) {
-          if (line && typeof line.description === 'string') line.description = line.description.trim();
-        }
-      }
+      trimDescriptions(request.body);
     },
     schema: {
-      body: {
-        type: 'object', additionalProperties: false, required: ['customerId', 'currency', 'lines'],
-        properties: {
-          customerId: { type: 'string', format: 'uuid' },
-          currency: { type: 'string', enum: Object.values(Currency) },
-          lines: {
-            type: 'array', minItems: 1, maxItems: 100,
-            items: {
-              type: 'object', additionalProperties: false, required: ['description', 'quantity', 'unitPriceMinor'],
-              properties: {
-                description: { type: 'string', minLength: 1, maxLength: 500 },
-                quantity: { type: 'integer', minimum: 1, maximum: 1000000 },
-                unitPriceMinor: moneySchema,
-              },
-            },
-          },
-        },
-      },
+      body: draftBodySchema,
       response: {
         201: invoiceResponseSchema,
       },
     },
   }, async (request, reply) => {
     const ownerId = request.authenticatedUserId!;
-    const lines = request.body.lines.map((line, position) => {
-      const unitPriceMinor = BigInt(line.unitPriceMinor);
-      return {
-        description: line.description, quantity: line.quantity, unitPriceMinor, position,
-        lineTotalMinor: unitPriceMinor * BigInt(line.quantity),
-      };
-    });
-    const totalMinor = lines.reduce((sum, line) => sum + line.lineTotalMinor, 0n);
-    if (totalMinor > maxMoneyMinor || lines.some(line => line.unitPriceMinor > maxMoneyMinor || line.lineTotalMinor > maxMoneyMinor)) {
+    const calculated = calculateDraft(request.body);
+    if (!calculated) {
       return reply.code(422).send({ error: { code: 'AMOUNT_LIMIT_EXCEEDED', message: 'Amount exceeds supported limit', details: [] } });
     }
+    const { lines, totalMinor } = calculated;
     try {
       const invoice = await database.$transaction(async (tx) => {
         const customer = await tx.customer.findFirst({ where: { id: request.body.customerId, ownerId }, select: { id: true } });
@@ -142,6 +171,97 @@ export async function registerInvoiceRoutes(app: FastifyInstance, database: Retu
     } catch (error) {
       if (error instanceof CustomerUnavailable) {
         return reply.code(404).send({ error: { code: 'CUSTOMER_NOT_FOUND', message: 'Customer not found', details: [] } });
+      }
+      throw error;
+    }
+  });
+
+  app.patch<{ Body: DraftInput; Params: { id: string }; Querystring: Record<string, never> }>('/api/v1/invoices/:id', {
+    bodyLimit: 256 * 1024,
+    preValidation: async request => { trimDescriptions(request.body); },
+    schema: {
+      params: { type: 'object', required: ['id'], properties: { id: { type: 'string', format: 'uuid' } } },
+      querystring: { type: 'object', additionalProperties: false, properties: {} },
+      body: draftBodySchema,
+      response: { 200: invoiceResponseSchema },
+    },
+  }, async (request, reply) => {
+    const ownerId = request.authenticatedUserId!;
+    const calculated = calculateDraft(request.body);
+    if (!calculated) {
+      return reply.code(422).send({ error: { code: 'AMOUNT_LIMIT_EXCEEDED', message: 'Amount exceeds supported limit', details: [] } });
+    }
+    try {
+      const invoice = await database.$transaction(async tx => {
+        const locked = await lockInvoice(tx, request.params.id, ownerId);
+        if (locked.status !== 'draft' || locked.finalizedAt !== null) throw new InvoiceNotEditable();
+        const customer = await tx.customer.findFirst({ where: { id: request.body.customerId, ownerId }, select: { id: true } });
+        if (!customer) throw new CustomerUnavailable();
+        await tx.invoiceLine.deleteMany({ where: { invoiceId: locked.id, invoice: { ownerId } } });
+        return tx.invoice.update({
+          where: { id: locked.id, ownerId },
+          data: {
+            customerId: customer.id, currency: request.body.currency, totalMinor: calculated.totalMinor,
+            lines: { create: calculated.lines },
+          },
+          select: invoiceSelect,
+        });
+      });
+      return serializeInvoice(invoice);
+    } catch (error) {
+      if (error instanceof InvoiceUnavailable) {
+        return reply.code(404).send({ error: { code: 'INVOICE_NOT_FOUND', message: 'Invoice not found', details: [] } });
+      }
+      if (error instanceof InvoiceNotEditable) {
+        return reply.code(409).send({ error: { code: 'INVOICE_NOT_EDITABLE', message: 'Invoice cannot be edited', details: [] } });
+      }
+      if (error instanceof CustomerUnavailable) {
+        return reply.code(404).send({ error: { code: 'CUSTOMER_NOT_FOUND', message: 'Customer not found', details: [] } });
+      }
+      throw error;
+    }
+  });
+
+  app.post<{ Params: { id: string }; Querystring: Record<string, never>; Body: Record<string, never> | undefined }>('/api/v1/invoices/:id/finalize', {
+    bodyLimit: 1024,
+    preValidation: async request => {
+      if (request.body === undefined) request.body = {};
+    },
+    schema: {
+      params: { type: 'object', required: ['id'], properties: { id: { type: 'string', format: 'uuid' } } },
+      querystring: { type: 'object', additionalProperties: false, properties: {} },
+      body: { type: 'object', additionalProperties: false, properties: {} },
+      response: { 200: invoiceResponseSchema },
+    },
+  }, async (request, reply) => {
+    const ownerId = request.authenticatedUserId!;
+    try {
+      const invoice = await database.$transaction(async tx => {
+        const locked = await lockInvoice(tx, request.params.id, ownerId);
+        if (locked.finalizedAt !== null) throw new InvoiceAlreadyFinalized();
+        if (locked.status !== 'draft') throw new InvoiceNotFinalizable();
+        const lineCount = await tx.invoiceLine.count({ where: { invoiceId: locked.id, invoice: { ownerId } } });
+        if (lineCount === 0) throw new InvoiceNotFinalizable();
+        // UPDATE locks the owner's counter, serializing numbers across different invoices.
+        const owner = await tx.user.update({
+          where: { id: ownerId }, data: { invoiceSequence: { increment: 1n } }, select: { invoiceSequence: true },
+        });
+        return tx.invoice.update({
+          where: { id: locked.id, ownerId },
+          data: { number: `INV-${owner.invoiceSequence.toString().padStart(6, '0')}`, finalizedAt: new Date() },
+          select: invoiceSelect,
+        });
+      });
+      return serializeInvoice(invoice);
+    } catch (error) {
+      if (error instanceof InvoiceUnavailable) {
+        return reply.code(404).send({ error: { code: 'INVOICE_NOT_FOUND', message: 'Invoice not found', details: [] } });
+      }
+      if (error instanceof InvoiceAlreadyFinalized) {
+        return reply.code(409).send({ error: { code: 'INVOICE_ALREADY_FINALIZED', message: 'Invoice is already finalized', details: [] } });
+      }
+      if (error instanceof InvoiceNotFinalizable) {
+        return reply.code(409).send({ error: { code: 'INVOICE_NOT_FINALIZABLE', message: 'Invoice cannot be finalized', details: [] } });
       }
       throw error;
     }
