@@ -69,6 +69,7 @@ model Invoice {
   lines      InvoiceLine[]
 
   @@unique([ownerId, number])
+  @@index([ownerId, id])
 }
 
 model InvoiceLine {

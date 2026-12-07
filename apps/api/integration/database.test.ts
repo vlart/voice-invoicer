@@ -1146,3 +1146,507 @@ it('enforces paired number/finalizedAt and a nonnegative counter in PostgreSQL',
   await expect(database!.user.update({ where: { id: c.user.id }, data: { invoiceSequence: -1n } })).rejects.toThrow();
   expect(await invoiceSequence(c.user.id)).toBe(0n);
 });
+
+async function finalizedDraft(label: string) {
+  const c = await editableDraft(label);
+  const response = await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } });
+  expect(response.statusCode).toBe(200);
+  return { ...c, finalized: response.json().invoice };
+}
+
+it.each(['MDL', 'EUR', 'USD'])('marks a finalized %s draft as sent, preserves exact contents and rejects repetition/editing', async currency => {
+  const c = await editableDraft('send-' + currency);
+  const edited = await inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload: {
+    customerId: c.customerId, currency, lines: [
+      draftLine({ unitPriceMinor: '9007199254740993' }),
+      draftLine({ quantity: 3, unitPriceMinor: '2' }),
+      draftLine({ unitPriceMinor: '0' }),
+    ],
+  } });
+  expect(edited.statusCode).toBe(200);
+  const finalized = await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } });
+  expect(finalized.statusCode).toBe(200);
+  const before = await storedDraft(c.original.id);
+  const response = await inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie } });
+  expect(response.statusCode).toBe(200);
+  expect(response.headers['cache-control']).toBe('no-store');
+  expect(response.json()).toEqual({ invoice: { ...finalized.json().invoice, status: 'sent' } });
+  expect(response.json().invoice.totalMinor).toBe('9007199254740999');
+  const after = { ...before, status: 'sent' };
+  expect(await storedDraft(c.original.id)).toEqual(after);
+  const read = await inject({ method: 'GET', url: c.url, headers: { cookie: c.cookie } });
+  expect(read.statusCode).toBe(200);
+  expect(read.json()).toEqual(response.json());
+  const repeated = await inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie }, payload: {} });
+  expect(repeated.statusCode).toBe(409);
+  expect(repeated.json()).toEqual({ error: { code: 'INVOICE_ALREADY_SENT', message: 'Invoice is already sent', details: [] } });
+  const patch = await inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload: draftInput(c.customerId) });
+  expect(patch.statusCode).toBe(409);
+  expect(patch.json().error.code).toBe('INVOICE_NOT_EDITABLE');
+  const refinalized = await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } });
+  expect(refinalized.statusCode).toBe(409);
+  expect(await storedDraft(c.original.id)).toEqual(after);
+  expect(await invoiceSequence(c.user.id)).toBe(1n);
+});
+
+it('rejects unfinalized drafts and paid invoices without modifying them', async () => {
+  const c = await editableDraft('send-invalid-state');
+  for (const state of ['draft', 'paid-unfinalized', 'paid-finalized']) {
+    if (state === 'paid-unfinalized') {
+      await database!.invoice.update({ where: { id: c.original.id }, data: { status: 'paid' } });
+    } else if (state === 'paid-finalized') {
+      await database!.invoice.update({ where: { id: c.original.id }, data: { status: 'draft' } });
+      expect((await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } })).statusCode).toBe(200);
+      await database!.invoice.update({ where: { id: c.original.id }, data: { status: 'paid' } });
+    }
+    const before = await storedDraft(c.original.id);
+    const response = await inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie }, payload: {} });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ error: { code: 'INVOICE_NOT_SENDABLE', message: 'Invoice cannot be marked as sent', details: [] } });
+    expect(await storedDraft(c.original.id)).toEqual(before);
+    const read = await inject({ method: 'GET', url: c.url, headers: { cookie: c.cookie } });
+    expect(read.statusCode).toBe(200);
+    expect(read.json().invoice.status).toBe(before.status);
+  }
+});
+
+it('returns identical foreign/absent mark-sent 404s in both owner directions', async () => {
+  const a = await finalizedDraft('send-owner-a');
+  const b = await finalizedDraft('send-owner-b');
+  expect((await inject({ method: 'POST', url: b.url + '/mark-sent', headers: { cookie: b.cookie } })).statusCode).toBe(200);
+  const before = await Promise.all([a, b].map(c => storedDraft(c.original.id)));
+  for (const [actor, target] of [[a, b], [b, a]]) {
+    const foreign = await inject({ method: 'POST', url: target!.url + '/mark-sent', headers: { cookie: actor!.cookie } });
+    const absent = await inject({ method: 'POST', url: '/api/v1/invoices/00000000-0000-0000-0000-000000000000/mark-sent', headers: { cookie: actor!.cookie } });
+    expect(foreign.statusCode).toBe(404);
+    expect(absent.statusCode).toBe(404);
+    expect(foreign.json()).toEqual(absent.json());
+    expect(foreign.json()).toEqual({ error: { code: 'INVOICE_NOT_FOUND', message: 'Invoice not found', details: [] } });
+  }
+  expect(await Promise.all([a, b].map(c => storedDraft(c.original.id)))).toEqual(before);
+});
+
+it('rejects mark-sent invalid input, sessions and CSRF without changing contents', async () => {
+  const c = await finalizedDraft('send-validation');
+  const before = await storedDraft(c.original.id);
+  for (const payload of [{ ownerId: c.user.id }, { status: 'sent' }, { totalMinor: '0' }, { number: 'INV-000002' }, { finalizedAt: null }, { lines: [] }, null, [], 'sent']) {
+    expect((await inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie, 'content-type': 'application/json' }, payload: JSON.stringify(payload) })).statusCode).toBe(400);
+  }
+  for (const url of [c.url + '/mark-sent?ownerId=' + c.user.id, c.url + '/mark-sent?extra=1', '/api/v1/invoices/invalid/mark-sent']) {
+    expect((await inject({ method: 'POST', url, headers: { cookie: c.cookie } })).statusCode).toBe(400);
+  }
+  for (const cookie of [undefined, 'voiceinvoice_session=malformed', 'voiceinvoice_session=' + '0'.repeat(64)]) {
+    expect((await inject({ method: 'POST', url: c.url + '/mark-sent', headers: cookie ? { cookie } : {} })).statusCode).toBe(401);
+  }
+  for (const origin of [undefined, 'null', 'https://attacker.example']) {
+    expect((await app!.inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie, ...(origin ? { origin } : {}) } })).statusCode).toBe(403);
+  }
+  expect((await inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie, 'sec-fetch-site': 'cross-site' } })).statusCode).toBe(403);
+  expect((await inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie, 'content-type': 'application/json' }, payload: '{' })).statusCode).toBe(400);
+  await database!.session.updateMany({ where: { userId: c.user.id }, data: { expiresAt: new Date(0) } });
+  expect((await inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie } })).statusCode).toBe(401);
+  const cookie = readSessionCookie(await login(c.user.email));
+  await database!.session.deleteMany({ where: { userId: c.user.id } });
+  expect((await inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie } })).statusCode).toBe(401);
+  expect(await storedDraft(c.original.id)).toEqual(before);
+  expect(await invoiceSequence(c.user.id)).toBe(1n);
+});
+
+it('marks one invoice sent only once under parallel requests', async () => {
+  const c = await finalizedDraft('send-parallel');
+  const before = await storedDraft(c.original.id);
+  const responses = await Promise.all([1, 2].map(() => inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie } })));
+  expect(responses.map(r => r.statusCode).sort()).toEqual([200, 409]);
+  expect(responses.find(r => r.statusCode === 409)!.json().error.code).toBe('INVOICE_ALREADY_SENT');
+  expect(await storedDraft(c.original.id)).toEqual({ ...before, status: 'sent' });
+  expect(await invoiceSequence(c.user.id)).toBe(1n);
+});
+
+it('serializes mark-sent with finalization without sending an unfinalized invoice', async () => {
+  const c = await editableDraft('send-finalize-race');
+  const [sent, finalized] = await Promise.all([
+    inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie } }),
+    inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } }),
+  ]);
+  expect(finalized.statusCode).toBe(200);
+  expect([200, 409]).toContain(sent.statusCode);
+  if (sent.statusCode === 409) expect(sent.json().error.code).toBe('INVOICE_NOT_SENDABLE');
+  const read = await inject({ method: 'GET', url: c.url, headers: { cookie: c.cookie } });
+  expect(read.json().invoice).toEqual({ ...finalized.json().invoice, status: sent.statusCode === 200 ? 'sent' : 'draft' });
+  expect(await invoiceSequence(c.user.id)).toBe(1n);
+});
+
+it('waits on the same Invoice row lock as PATCH and finalize', async () => {
+  const c = await finalizedDraft('send-shared-lock');
+  const before = await storedDraft(c.original.id);
+  const blocker = new pg.Client({ connectionString: testUrl.toString() });
+  await blocker.connect();
+  let requests: ReturnType<typeof inject>[] = [];
+  try {
+    await blocker.query('BEGIN');
+    await blocker.query('SELECT id FROM "Invoice" WHERE id = $1 FOR UPDATE', [c.original.id]);
+    requests = [
+      inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie } }),
+      inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } }),
+      inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload: draftInput(c.customerId) }),
+    ];
+    // Start the lazy inject promises while the independent connection holds the row.
+    const running = requests.map(r => r.then(result => result));
+    let waiting = 0;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const result = await admin.query(`SELECT count(*)::int AS count FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE%'`, [testName]);
+      waiting = result.rows[0].count;
+      if (waiting === 3) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    expect(waiting).toBe(3);
+    expect(await storedDraft(c.original.id)).toEqual(before);
+    await blocker.query('ROLLBACK');
+    const responses = await Promise.all(running);
+    expect(responses.map(r => r.statusCode)).toEqual([200, 409, 409]);
+    expect(await storedDraft(c.original.id)).toEqual({ ...before, status: 'sent' });
+  } finally {
+    await blocker.query('ROLLBACK');
+    await blocker.end();
+    await Promise.all(requests);
+  }
+});
+
+it('rolls back a failed mark-sent write and allows a later retry', async () => {
+  const c = await finalizedDraft('send-rollback');
+  const before = await storedDraft(c.original.id);
+  await database!.$executeRaw`ALTER TABLE "Invoice" ADD CONSTRAINT "g6_test_send_failure" CHECK ("status" <> 'sent') NOT VALID`;
+  try {
+    const response = await inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie } });
+    expect(response.statusCode).toBe(500);
+    expect(response.json()).toEqual({ error: { code: 'INTERNAL_ERROR', message: 'Internal server error', details: [] } });
+    expect(await storedDraft(c.original.id)).toEqual(before);
+    expect(await invoiceSequence(c.user.id)).toBe(1n);
+  } finally {
+    await database!.$executeRaw`ALTER TABLE "Invoice" DROP CONSTRAINT "g6_test_send_failure"`;
+  }
+  expect((await inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie }, payload: {} })).statusCode).toBe(200);
+  expect(await storedDraft(c.original.id)).toEqual({ ...before, status: 'sent' });
+});
+
+async function sentInvoice(label: string) {
+  const c = await finalizedDraft(label);
+  const response = await inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie } });
+  expect(response.statusCode).toBe(200);
+  return { ...c, sent: response.json().invoice };
+}
+
+it.each(['MDL', 'EUR', 'USD'])('marks a sent %s invoice paid with exact contents, repeat and GET preserved', async currency => {
+  const c = await editableDraft('pay-' + currency);
+  expect((await inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload: {
+    customerId: c.customerId, currency, lines: [
+      draftLine({ unitPriceMinor: '9007199254740993' }),
+      draftLine({ quantity: 3, unitPriceMinor: '2' }), draftLine({ unitPriceMinor: '0' }),
+    ],
+  } })).statusCode).toBe(200);
+  expect((await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } })).statusCode).toBe(200);
+  const sent = await inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie } });
+  expect(sent.statusCode).toBe(200);
+  const before = await storedDraft(c.original.id);
+  const paid = await inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie } });
+  expect(paid.statusCode).toBe(200);
+  expect(paid.headers['cache-control']).toBe('no-store');
+  expect(paid.json()).toEqual({ invoice: { ...sent.json().invoice, status: 'paid' } });
+  expect(paid.json().invoice.totalMinor).toBe('9007199254740999');
+  const repeated = await inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie }, payload: {} });
+  expect(repeated.statusCode).toBe(200);
+  expect(repeated.json()).toEqual(paid.json());
+  const read = await inject({ method: 'GET', url: c.url, headers: { cookie: c.cookie } });
+  expect(read.statusCode).toBe(200);
+  expect(read.json()).toEqual(paid.json());
+  for (const action of ['/mark-sent', '/finalize']) {
+    expect((await inject({ method: 'POST', url: c.url + action, headers: { cookie: c.cookie } })).statusCode).toBe(409);
+  }
+  const patch = await inject({ method: 'PATCH', url: c.url, headers: { cookie: c.cookie }, payload: draftInput(c.customerId) });
+  expect(patch.statusCode).toBe(409);
+  expect(patch.json().error.code).toBe('INVOICE_NOT_EDITABLE');
+  expect(await storedDraft(c.original.id)).toEqual({ ...before, status: 'paid' });
+  expect(await invoiceSequence(c.user.id)).toBe(1n);
+});
+
+it('rejects mark-paid for drafts both before and after finalization', async () => {
+  const c = await editableDraft('pay-draft');
+  for (const finalized of [false, true]) {
+    if (finalized) expect((await inject({ method: 'POST', url: c.url + '/finalize', headers: { cookie: c.cookie } })).statusCode).toBe(200);
+    const before = await storedDraft(c.original.id);
+    const response = await inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie }, payload: {} });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ error: { code: 'INVOICE_NOT_PAYABLE', message: 'Invoice cannot be marked as paid', details: [] } });
+    expect(await storedDraft(c.original.id)).toEqual(before);
+    expect(await invoiceSequence(c.user.id)).toBe(finalized ? 1n : 0n);
+  }
+});
+
+it('returns identical foreign/absent mark-paid 404s in both owner directions including paid repeats', async () => {
+  const a = await sentInvoice('pay-owner-a');
+  const b = await sentInvoice('pay-owner-b');
+  expect((await inject({ method: 'POST', url: b.url + '/mark-paid', headers: { cookie: b.cookie } })).statusCode).toBe(200);
+  const before = await Promise.all([a, b].map(c => storedDraft(c.original.id)));
+  for (const [actor, target] of [[a, b], [b, a]]) {
+    const foreign = await inject({ method: 'POST', url: target!.url + '/mark-paid', headers: { cookie: actor!.cookie } });
+    const absent = await inject({ method: 'POST', url: '/api/v1/invoices/00000000-0000-0000-0000-000000000000/mark-paid', headers: { cookie: actor!.cookie } });
+    expect(foreign.statusCode).toBe(404);
+    expect(absent.statusCode).toBe(404);
+    expect(foreign.json()).toEqual(absent.json());
+    expect(foreign.json()).toEqual({ error: { code: 'INVOICE_NOT_FOUND', message: 'Invoice not found', details: [] } });
+  }
+  expect(await Promise.all([a, b].map(c => storedDraft(c.original.id)))).toEqual(before);
+});
+
+it('rejects mark-paid invalid input, sessions and CSRF without modifying the invoice', async () => {
+  const c = await sentInvoice('pay-validation');
+  const before = await storedDraft(c.original.id);
+  for (const payload of [{ ownerId: c.user.id }, { status: 'paid' }, { paidAt: new Date().toISOString() }, { totalMinor: '0' }, { number: 'INV-000002' }, { finalizedAt: null }, { lines: [] }, null, [], 'paid']) {
+    expect((await inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie, 'content-type': 'application/json' }, payload: JSON.stringify(payload) })).statusCode).toBe(400);
+  }
+  for (const url of [c.url + '/mark-paid?ownerId=' + c.user.id, c.url + '/mark-paid?extra=1', '/api/v1/invoices/invalid/mark-paid']) {
+    expect((await inject({ method: 'POST', url, headers: { cookie: c.cookie } })).statusCode).toBe(400);
+  }
+  for (const cookie of [undefined, 'voiceinvoice_session=malformed', 'voiceinvoice_session=' + '0'.repeat(64)]) {
+    expect((await inject({ method: 'POST', url: c.url + '/mark-paid', headers: cookie ? { cookie } : {} })).statusCode).toBe(401);
+  }
+  for (const origin of [undefined, 'null', 'https://attacker.example']) {
+    expect((await app!.inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie, ...(origin ? { origin } : {}) } })).statusCode).toBe(403);
+  }
+  expect((await inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie, 'sec-fetch-site': 'cross-site' } })).statusCode).toBe(403);
+  expect((await inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie, 'content-type': 'application/json' }, payload: '{' })).statusCode).toBe(400);
+  expect((await inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie, 'content-type': 'application/json' }, payload: JSON.stringify({ extra: 'x'.repeat(1024) }) })).statusCode).toBe(413);
+  await database!.session.updateMany({ where: { userId: c.user.id }, data: { expiresAt: new Date(0) } });
+  expect((await inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie } })).statusCode).toBe(401);
+  const cookie = readSessionCookie(await login(c.user.email));
+  await database!.session.deleteMany({ where: { userId: c.user.id } });
+  expect((await inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie } })).statusCode).toBe(401);
+  expect(await storedDraft(c.original.id)).toEqual(before);
+  expect(await invoiceSequence(c.user.id)).toBe(1n);
+});
+
+it('returns the same paid invoice for parallel mark-paid requests', async () => {
+  const c = await sentInvoice('pay-parallel');
+  const before = await storedDraft(c.original.id);
+  const responses = await Promise.all([1, 2].map(() => inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie } })));
+  expect(responses.map(r => r.statusCode)).toEqual([200, 200]);
+  expect(responses[0]!.json()).toEqual({ invoice: { ...c.sent, status: 'paid' } });
+  expect(responses[1]!.json()).toEqual(responses[0]!.json());
+  expect(await storedDraft(c.original.id)).toEqual({ ...before, status: 'paid' });
+  expect(await invoiceSequence(c.user.id)).toBe(1n);
+});
+
+it('returns a paid repeat without issuing any invoice UPDATE', async () => {
+  const c = await sentInvoice('pay-no-update');
+  const paid = await inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie } });
+  expect(paid.statusCode).toBe(200);
+  const before = await storedDraft(c.original.id);
+  // Existing paid rows are allowed, but any UPDATE of one (even a no-op) would fail.
+  await database!.$executeRaw`ALTER TABLE "Invoice" ADD CONSTRAINT "g6_test_paid_no_update" CHECK ("status" <> 'paid') NOT VALID`;
+  try {
+    const repeated = await inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie }, payload: {} });
+    expect(repeated.statusCode).toBe(200);
+    expect(repeated.json()).toEqual(paid.json());
+    expect(await storedDraft(c.original.id)).toEqual(before);
+  } finally {
+    await database!.$executeRaw`ALTER TABLE "Invoice" DROP CONSTRAINT "g6_test_paid_no_update"`;
+  }
+});
+
+it('serializes mark-paid with mark-sent without skipping the sent transition', async () => {
+  const c = await finalizedDraft('pay-send-race');
+  const [paid, sent] = await Promise.all([
+    inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie } }),
+    inject({ method: 'POST', url: c.url + '/mark-sent', headers: { cookie: c.cookie } }),
+  ]);
+  expect(sent.statusCode).toBe(200);
+  expect([200, 409]).toContain(paid.statusCode);
+  if (paid.statusCode === 409) expect(paid.json().error.code).toBe('INVOICE_NOT_PAYABLE');
+  const read = await inject({ method: 'GET', url: c.url, headers: { cookie: c.cookie } });
+  expect(read.json().invoice).toEqual({ ...sent.json().invoice, status: paid.statusCode === 200 ? 'paid' : 'sent' });
+  expect(await invoiceSequence(c.user.id)).toBe(1n);
+});
+
+it('waits for the common Invoice lock before checking the mark-paid state', async () => {
+  const c = await finalizedDraft('pay-lock');
+  const before = await storedDraft(c.original.id);
+  const blocker = new pg.Client({ connectionString: testUrl.toString() });
+  await blocker.connect();
+  let running: Promise<Awaited<ReturnType<typeof inject>>> | undefined;
+  try {
+    await blocker.query('BEGIN');
+    await blocker.query('SELECT id FROM "Invoice" WHERE id = $1 FOR UPDATE', [c.original.id]);
+    running = inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie } }).then(r => r);
+    let waiting = 0;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const result = await admin.query(`SELECT count(*)::int AS count FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE%'`, [testName]);
+      waiting = result.rows[0].count;
+      if (waiting === 1) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    expect(waiting).toBe(1);
+    expect(await storedDraft(c.original.id)).toEqual(before);
+    // Simulate the committed mark-sent while mark-paid is waiting: it must see sent.
+    await blocker.query('UPDATE "Invoice" SET status = $1 WHERE id = $2', ['sent', c.original.id]);
+    await blocker.query('COMMIT');
+    const response = await running;
+    expect(response.statusCode).toBe(200);
+    expect(response.json().invoice).toEqual({ ...c.finalized, status: 'paid' });
+    expect(await storedDraft(c.original.id)).toEqual({ ...before, status: 'paid' });
+  } finally {
+    await blocker.query('ROLLBACK');
+    await blocker.end();
+    await running;
+  }
+});
+
+it('rolls back failed mark-paid writes and allows a later retry', async () => {
+  const c = await sentInvoice('pay-rollback');
+  const before = await storedDraft(c.original.id);
+  await database!.$executeRaw`ALTER TABLE "Invoice" ADD CONSTRAINT "g6_test_pay_failure" CHECK ("status" <> 'paid') NOT VALID`;
+  try {
+    const response = await inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie } });
+    expect(response.statusCode).toBe(500);
+    expect(response.json()).toEqual({ error: { code: 'INTERNAL_ERROR', message: 'Internal server error', details: [] } });
+    expect(await storedDraft(c.original.id)).toEqual(before);
+    expect(await invoiceSequence(c.user.id)).toBe(1n);
+  } finally {
+    await database!.$executeRaw`ALTER TABLE "Invoice" DROP CONSTRAINT "g6_test_pay_failure"`;
+  }
+  expect((await inject({ method: 'POST', url: c.url + '/mark-paid', headers: { cookie: c.cookie } })).statusCode).toBe(200);
+  expect(await storedDraft(c.original.id)).toEqual({ ...before, status: 'paid' });
+});
+
+it('returns an empty private invoice page without requiring Origin', async () => {
+  const c = await draftContext('list-empty');
+  const response = await app!.inject({ method: 'GET', url: '/api/v1/invoices', headers: { cookie: c.cookie } });
+  expect(response.statusCode).toBe(200);
+  expect(response.headers['cache-control']).toBe('no-store');
+  expect(response.json()).toEqual({ invoices: [], nextCursor: null });
+});
+
+it('isolates invoice pages in both owner directions with interleaved IDs and foreign/absent cursors', async () => {
+  const a = await draftContext('list-owner-a');
+  const b = await draftContext('list-owner-b');
+  const ids = Array.from({ length: 8 }, (_, i) => `70000000-0000-4000-8000-${((i + 1) * 2).toString(16).padStart(12, '0')}`);
+  const statuses = ['draft', 'draft', 'sent', 'paid', 'paid', 'sent', 'draft', 'draft'] as const;
+  const currencies = ['MDL', 'EUR', 'USD'] as const;
+  const amounts = [0n, 1n, 9007199254740993n, 9223372036854775807n];
+  for (const [i, id] of ids.entries()) {
+    const c = i % 2 === 0 ? a : b;
+    const finalized = i >= 2;
+    await database!.invoice.create({ data: {
+      id, ownerId: c.user.id, customerId: c.customerId, status: statuses[i], currency: currencies[i % 3],
+      totalMinor: amounts[i % 4]!, createdAt: new Date(Date.UTC(2026, 11, 5, 0, 0, 8 - i)),
+      ...(finalized ? { number: `INV-${String(i + 1).padStart(6, '0')}`, finalizedAt: new Date('2026-12-05T00:00:00.000Z') } : {}),
+      lines: { create: [{ position: 0, description: 'Private line content ' + c.user.id, quantity: 1, unitPriceMinor: amounts[i % 4]!, lineTotalMinor: amounts[i % 4]! }] },
+    } });
+  }
+  const before = await Promise.all(ids.map(id => storedDraft(id)));
+  for (const [c, parity] of [[a, 0], [b, 1]] as const) {
+    const ownIds = ids.filter((_, i) => i % 2 === parity);
+    const summaries = [];
+    for (const id of ownIds) {
+      const detail = await inject({ method: 'GET', url: '/api/v1/invoices/' + id, headers: { cookie: c.cookie } });
+      expect(detail.statusCode).toBe(200);
+      const { lines, ...summary } = detail.json().invoice;
+      summaries.push(summary);
+    }
+    const all = await inject({ method: 'GET', url: '/api/v1/invoices', headers: { cookie: c.cookie } });
+    expect(all.statusCode).toBe(200);
+    expect(all.json()).toEqual({ invoices: summaries, nextCursor: null });
+    expect(Object.keys(all.json().invoices[0]).sort()).toEqual(['createdAt', 'currency', 'customerId', 'finalizedAt', 'id', 'number', 'status', 'totalMinor']);
+    expect(all.body).not.toContain('Private line content');
+    expect(all.body).not.toContain(c.user.id);
+    let cursor: string | null = null;
+    const visited: string[] = [];
+    for (let page = 0; page < ownIds.length; page++) {
+      const response = await inject({ method: 'GET', url: '/api/v1/invoices?limit=1' + (cursor ? '&cursor=' + cursor : ''), headers: { cookie: c.cookie } });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.json().invoices).toEqual([summaries[page]]);
+      cursor = response.json().nextCursor;
+      expect(cursor).toBe(page < ownIds.length - 1 ? ownIds[page] : null);
+      visited.push(response.json().invoices[0].id);
+    }
+    expect(visited).toEqual(ownIds);
+    for (const boundary of [ids[parity === 0 ? 1 : 2]!, '70000000-0000-4000-8000-000000000005']) {
+      const page = await inject({ method: 'GET', url: '/api/v1/invoices?limit=2&cursor=' + boundary, headers: { cookie: c.cookie } });
+      const remaining = summaries.filter(s => s.id > boundary);
+      expect(page.statusCode).toBe(200);
+      expect(page.json()).toEqual({ invoices: remaining.slice(0, 2), nextCursor: remaining.length > 2 ? remaining[1].id : null });
+    }
+    const beyond = await inject({ method: 'GET', url: '/api/v1/invoices?cursor=ffffffff-ffff-4fff-bfff-ffffffffffff', headers: { cookie: c.cookie } });
+    expect(beyond.statusCode).toBe(200);
+    expect(beyond.json()).toEqual({ invoices: [], nextCursor: null });
+  }
+  expect(await Promise.all(ids.map(id => storedDraft(id)))).toEqual(before);
+});
+
+it('bounds invoice pages by default20/max100 and ends exactly at the last row', async () => {
+  const c = await draftContext('list-bounds');
+  const ids = Array.from({ length: 105 }, (_, i) => `80000000-0000-4000-8000-${(i + 1).toString(16).padStart(12, '0')}`);
+  await database!.invoice.createMany({ data: ids.map(id => ({ id, ownerId: c.user.id, customerId: c.customerId, currency: 'MDL', totalMinor: 0n })) });
+  for (const [query, expectedIds, nextCursor] of [
+    ['', ids.slice(0, 20), ids[19]],
+    ['?limit=100', ids.slice(0, 100), ids[99]],
+    ['?limit=5&cursor=' + ids[99], ids.slice(100), null],
+    ['?limit=100&cursor=' + ids[99], ids.slice(100), null],
+    ['?limit=1&cursor=' + ids[103], ids.slice(104), null],
+    ['?limit=1&cursor=' + ids[104], [], null],
+  ] as const) {
+    const response = await inject({ method: 'GET', url: '/api/v1/invoices' + query, headers: { cookie: c.cookie } });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().invoices.map((i: { id: string }) => i.id)).toEqual(expectedIds);
+    expect(response.json().nextCursor).toBe(nextCursor);
+  }
+});
+
+it('continues invoice pagination after the cursor row has been deleted', async () => {
+  const c = await draftContext('list-deleted-cursor');
+  const ids = ['90000000-0000-4000-8000-000000000001', '90000000-0000-4000-8000-000000000002'];
+  await database!.invoice.createMany({ data: ids.map(id => ({ id, ownerId: c.user.id, customerId: c.customerId, currency: 'USD', totalMinor: 0n })) });
+  const first = await inject({ method: 'GET', url: '/api/v1/invoices?limit=1', headers: { cookie: c.cookie } });
+  expect(first.statusCode).toBe(200);
+  expect(first.json().nextCursor).toBe(ids[0]);
+  await database!.invoice.delete({ where: { id: ids[0] } });
+  const next = await inject({ method: 'GET', url: '/api/v1/invoices?limit=1&cursor=' + first.json().nextCursor, headers: { cookie: c.cookie } });
+  expect(next.statusCode).toBe(200);
+  expect(next.json().invoices.map((i: { id: string }) => i.id)).toEqual([ids[1]]);
+  expect(next.json().nextCursor).toBeNull();
+});
+
+it('rejects invalid invoice pagination and all unrecognized query fields', async () => {
+  const c = await draftContext('list-validation');
+  for (const query of [
+    'limit=0', 'limit=101', 'limit=1000', 'limit=-1', 'limit=1.5', 'limit=1e2', 'limit=abc', 'limit=01', 'limit=',
+    'limit=%201', 'limit=%2B1', 'limit=1%0A', 'limit=1&limit=2', 'limit[]=1',
+    'cursor=not-a-uuid', 'cursor=', 'cursor=00000000-0000-0000-0000-000000000001&cursor=00000000-0000-0000-0000-000000000002',
+    'ownerId=' + c.user.id, 'status=paid', 'customerId=' + c.customerId, 'sort=createdAt', 'unexpected=value',
+  ]) {
+    const response = await inject({ method: 'GET', url: '/api/v1/invoices?' + query, headers: { cookie: c.cookie } });
+    expect(response.statusCode, query).toBe(400);
+    expect(response.json().error.code).toBe('VALIDATION_ERROR');
+    expect(response.headers['cache-control']).toBe('no-store');
+  }
+});
+
+it('rejects absent, malformed, forged, expired and revoked sessions before invoice list validation', async () => {
+  for (const cookie of [undefined, 'voiceinvoice_session=malformed', 'voiceinvoice_session=' + '0'.repeat(64)]) {
+    const response = await app!.inject({ method: 'GET', url: '/api/v1/invoices?ownerId=claimed-owner', headers: cookie ? { cookie } : {} });
+    expect(response.statusCode).toBe(401);
+    expect(response.json().error.code).toBe('UNAUTHENTICATED');
+  }
+  const c = await draftContext('list-session');
+  await database!.session.updateMany({ where: { userId: c.user.id }, data: { expiresAt: new Date(0) } });
+  expect((await inject({ method: 'GET', url: '/api/v1/invoices', headers: { cookie: c.cookie } })).statusCode).toBe(401);
+  const cookie = readSessionCookie(await login(c.user.email));
+  expect((await inject({ method: 'POST', url: '/api/v1/auth/logout', headers: { cookie } })).statusCode).toBe(204);
+  expect((await inject({ method: 'GET', url: '/api/v1/invoices', headers: { cookie } })).statusCode).toBe(401);
+});
+
+it('applies the owner/id invoice pagination index on the empty test database', async () => {
+  const rows = await database!.$queryRaw<{ indexdef: string }[]>`SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'Invoice' AND indexname = 'Invoice_ownerId_id_idx'`;
+  expect(rows).toHaveLength(1);
+  expect(rows[0]!.indexdef).toContain('("ownerId", id)');
+});
